@@ -11,6 +11,19 @@ pub enum PathError {
     Parse(#[from] Box<pest::error::Error<Rule>>),
 }
 
+/// A segment of an [`XPath`].
+///
+/// `.file.hashes[i].value` is made of `Name("file")`, `Name("hashes")`,
+/// `Binder(b'i')` and `Name("value")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Segment {
+    /// A field name.
+    Name(String),
+    /// A binder (`[x]`) naming one element of the array it follows.
+    /// Holds the binder's lowercase ASCII letter.
+    Binder(u8),
+}
+
 /// Cross Path allowing to recursively retrieve a [FieldValue](crate::FieldValue)
 /// from a structure implementing [`FieldGetter`](crate::FieldGetter).
 ///
@@ -59,7 +72,7 @@ pub enum PathError {
 #[derive(Clone, Debug, Eq)]
 pub struct XPath {
     path: String,
-    segments: Vec<String>,
+    segments: Vec<Segment>,
 }
 
 impl Hash for XPath {
@@ -128,20 +141,24 @@ impl XPath {
     /// Returns a reference to the segments of this path.
     ///
     /// Path segments are the individual components extracted from the path string.
-    /// For a path like `.a.b.c`, the segments will be `["a", "b", "c"]`.
+    /// For a path like `.a.b[i].c`, the segments will be
+    /// `[Name("a"), Name("b"), Binder(b'i'), Name("c")]`.
     /// The dot (`.`) character is used as the segment separator.
     ///
     /// # Examples
     ///
     /// ```rust
-    /// use gene::XPath;
+    /// use gene::{Segment, XPath};
     ///
     /// let path = XPath::parse(".field.subfield").unwrap();
     /// let segments = path.segments();
-    /// assert_eq!(segments, &vec!["field".to_string(), "subfield".to_string()]);
+    /// assert_eq!(
+    ///     segments,
+    ///     &[Segment::Name("field".into()), Segment::Name("subfield".into())]
+    /// );
     /// ```
     #[inline]
-    pub fn segments(&self) -> &[String] {
+    pub fn segments(&self) -> &[Segment] {
         &self.segments
     }
 
@@ -149,21 +166,21 @@ impl XPath {
     ///
     /// This provides a more efficient way to access path segments when you need
     /// to iterate over them rather than access the full vector. The iterator
-    /// yields string references to each segment.
+    /// yields references to each [`Segment`].
     ///
     /// # Examples
     ///
     /// ```rust
-    /// use gene::XPath;
+    /// use gene::{Segment, XPath};
     ///
     /// let path = XPath::parse(".field.subfield").unwrap();
     /// let mut iter = path.iter_segments();
-    /// assert_eq!(iter.next(), Some(&"field".to_string()));
-    /// assert_eq!(iter.next(), Some(&"subfield".to_string()));
+    /// assert_eq!(iter.next(), Some(&Segment::Name("field".into())));
+    /// assert_eq!(iter.next(), Some(&Segment::Name("subfield".into())));
     /// assert_eq!(iter.next(), None);
     /// ```
     #[inline]
-    pub fn iter_segments(&self) -> core::slice::Iter<'_, std::string::String> {
+    pub fn iter_segments(&self) -> core::slice::Iter<'_, Segment> {
         self.segments.iter()
     }
 
@@ -191,25 +208,52 @@ impl XPath {
 mod test {
     use std::str::FromStr;
 
-    use super::XPath;
+    use super::{Segment, XPath};
+
+    fn name(s: &str) -> Segment {
+        Segment::Name(s.into())
+    }
 
     #[test]
     fn test_path() {
         let s = r#".data.exe.file."with space"."with .""#;
         let p = XPath::from_str(s).unwrap();
         assert_eq!(p.to_string_lossy(), s);
-        assert_eq!(p.segments[0], "data");
-        assert_eq!(p.segments[1], "exe");
-        assert_eq!(p.segments[2], "file");
-        assert_eq!(p.segments[3], "with space");
-        assert_eq!(p.segments[4], "with .");
+        assert_eq!(p.segments[0], name("data"));
+        assert_eq!(p.segments[1], name("exe"));
+        assert_eq!(p.segments[2], name("file"));
+        assert_eq!(p.segments[3], name("with space"));
+        assert_eq!(p.segments[4], name("with ."));
         assert_eq!(p, XPath::from_str(s).unwrap());
 
         let mut i = p.iter_segments();
-        assert_eq!(i.next(), Some(&"data".into()));
-        assert_eq!(i.next(), Some(&"exe".into()));
-        assert_eq!(i.next(), Some(&"file".into()));
-        assert_eq!(i.next(), Some(&"with space".into()));
-        assert_eq!(i.next(), Some(&"with .".into()));
+        assert_eq!(i.next(), Some(&name("data")));
+        assert_eq!(i.next(), Some(&name("exe")));
+        assert_eq!(i.next(), Some(&name("file")));
+        assert_eq!(i.next(), Some(&name("with space")));
+        assert_eq!(i.next(), Some(&name("with .")));
+    }
+
+    #[test]
+    fn test_path_with_binders() {
+        let s = r#".file.hashes[i].value."with space"[j]"#;
+        let p = XPath::from_str(s).unwrap();
+        assert_eq!(p.to_string(), s);
+        assert_eq!(
+            p.segments(),
+            &[
+                name("file"),
+                name("hashes"),
+                Segment::Binder(b'i'),
+                name("value"),
+                name("with space"),
+                Segment::Binder(b'j'),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_path_rejects_leading_binder() {
+        assert!(XPath::from_str("[i].file").is_err());
     }
 }

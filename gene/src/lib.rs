@@ -164,7 +164,7 @@ pub mod values;
 pub use values::FieldValue;
 
 mod paths;
-pub use paths::XPath;
+pub use paths::{Segment, XPath};
 
 mod raw_path;
 pub use gene_encoding::escape_invalid_utf8;

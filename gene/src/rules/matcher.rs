@@ -16,7 +16,7 @@ use crate::{
     Event, FieldValue,
 };
 
-use crate::paths::{PathError, XPath};
+use crate::paths::{PathError, Segment, XPath};
 
 #[derive(Parser)]
 #[grammar = "rules/grammars/match.pest"]
@@ -26,30 +26,25 @@ impl MatchParser {
     #[inline]
     pub(crate) fn parse_path_segments(
         pairs: Pairs<Rule>,
-    ) -> Result<Vec<String>, Box<pest::error::Error<Rule>>> {
-        fn _parse_segments(mut pairs: Pairs<Rule>, segments: &mut Vec<String>) {
-            if let Some(next) = pairs.next() {
-                match next.as_rule() {
-                    Rule::field_path => _parse_segments(next.into_inner(), segments),
-                    Rule::segment | Rule::segment_with_ws => {
-                        segments.push(next.as_str().into());
-                        if let Some(next) = pairs.next() {
-                            _parse_segments(next.into_inner(), segments)
-                        }
-                    }
-                    _ => {}
+    ) -> Result<Vec<Segment>, Box<pest::error::Error<Rule>>> {
+        let mut segments = vec![];
+        // flatten walks nested field_path pairs in source order
+        for pair in pairs.flatten() {
+            match pair.as_rule() {
+                Rule::segment | Rule::segment_with_ws => {
+                    segments.push(Segment::Name(pair.as_str().into()))
                 }
+                // the grammar guarantees exactly one ASCII letter
+                Rule::binder_name => segments.push(Segment::Binder(pair.as_str().as_bytes()[0])),
+                _ => {}
             }
         }
-
-        let mut segments = vec![];
-        _parse_segments(pairs, &mut segments);
         Ok(segments)
     }
 
     pub(crate) fn parse_path<S: AsRef<str>>(
         s: S,
-    ) -> Result<Vec<String>, Box<pest::error::Error<Rule>>> {
+    ) -> Result<Vec<Segment>, Box<pest::error::Error<Rule>>> {
         let pairs = MatchParser::parse(Rule::field_path, s.as_ref())?;
         Self::parse_path_segments(pairs)
     }
@@ -741,9 +736,9 @@ mod test {
         let dm = DirectMatch::from_str(r#".data.exe.file == "ba ba C:\windows\test\w""#).unwrap();
 
         assert_eq!(dm.field_path.to_string_lossy(), ".data.exe.file");
-        assert_eq!(dm.field_path.segments()[0], "data");
-        assert_eq!(dm.field_path.segments()[1], "exe");
-        assert_eq!(dm.field_path.segments()[2], "file");
+        assert_eq!(dm.field_path.segments()[0], Segment::Name("data".into()));
+        assert_eq!(dm.field_path.segments()[1], Segment::Name("exe".into()));
+        assert_eq!(dm.field_path.segments()[2], Segment::Name("file".into()));
 
         assert!(DirectMatch::from_str(r#".data.exe.size == none"#)
             .unwrap()
@@ -1341,8 +1336,11 @@ mod test {
             im.other_field.to_string_lossy(),
             r#".data."field with space""#
         );
-        assert_eq!(im.other_field.segments()[0], "data");
-        assert_eq!(im.other_field.segments()[1], "field with space");
+        assert_eq!(im.other_field.segments()[0], Segment::Name("data".into()));
+        assert_eq!(
+            im.other_field.segments()[1],
+            Segment::Name("field with space".into())
+        );
     }
 
     #[test]
@@ -1350,11 +1348,39 @@ mod test {
         let segments =
             MatchParser::parse_path(r#".data.exe.file."with whitespace"."whitespace and .""#)
                 .unwrap();
-        assert_eq!(segments[0], "data");
-        assert_eq!(segments[1], "exe");
-        assert_eq!(segments[2], "file");
-        assert_eq!(segments[3], "with whitespace");
-        assert_eq!(segments[4], "whitespace and .");
+        assert_eq!(segments[0], Segment::Name("data".into()));
+        assert_eq!(segments[1], Segment::Name("exe".into()));
+        assert_eq!(segments[2], Segment::Name("file".into()));
+        assert_eq!(segments[3], Segment::Name("with whitespace".into()));
+        assert_eq!(segments[4], Segment::Name("whitespace and .".into()));
+    }
+
+    #[test]
+    fn test_direct_match_with_binder() {
+        let dm = DirectMatch::from_str(".file.hashes[i].value == 'abc'").unwrap();
+        assert_eq!(
+            dm.field_path.segments(),
+            &[
+                Segment::Name("file".into()),
+                Segment::Name("hashes".into()),
+                Segment::Binder(b'i'),
+                Segment::Name("value".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_direct_match_rejects_invalid_binders() {
+        for invalid in [
+            ".file.hashes[I].value == 'abc'",
+            ".file.hashes[ij].value == 'abc'",
+            ".file.hashes[0].value == 'abc'",
+            ".file.hashes[].value == 'abc'",
+            ".file.hashes[ i ].value == 'abc'",
+            ".file.hashes[i][j].value == 'abc'",
+        ] {
+            assert!(DirectMatch::from_str(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
