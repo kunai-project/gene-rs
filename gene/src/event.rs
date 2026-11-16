@@ -38,14 +38,15 @@ use crate::{FieldValue, Segment, XPath};
 pub struct FieldNameIterator<'f> {
     i: Option<usize>,
     segments: &'f [Segment],
+    bindings: &'f [Binding],
 }
+
+/// A binder name (`b'i'` for `[i]`) and the index of the array element it is bound to.
+pub(crate) type Binding = (u8, usize);
 
 impl<'f> From<&'f [Segment]> for FieldNameIterator<'f> {
     fn from(value: &'f [Segment]) -> Self {
-        Self {
-            i: None,
-            segments: value,
-        }
+        Self::with_bindings(value, &[])
     }
 }
 
@@ -56,6 +57,38 @@ impl<'f> From<&'f XPath> for FieldNameIterator<'f> {
 }
 
 impl<'f> FieldNameIterator<'f> {
+    pub(crate) fn with_bindings(segments: &'f [Segment], bindings: &'f [Binding]) -> Self {
+        Self {
+            i: None,
+            segments,
+            bindings,
+        }
+    }
+
+    #[inline]
+    fn next_index(&self) -> Option<usize> {
+        match self.i {
+            Some(i) => i.checked_add(1),
+            None => Some(0),
+        }
+    }
+
+    /// Moves past the binder following the current field, if any, and
+    /// returns the element index it is bound to.
+    // The binder is consumed so that a nested `Vec` does not see it again.
+    #[inline]
+    fn next_bound_index(&mut self) -> Option<usize> {
+        let next = self.next_index()?;
+        let Some(Segment::Binder(binder)) = self.segments.get(next) else {
+            return None;
+        };
+        self.i = Some(next);
+        self.bindings
+            .iter()
+            .find(|(name, _)| name == binder)
+            .map(|(_, index)| *index)
+    }
+
     /// Advances the iterator and returns the next field name.
     ///
     /// This method moves the iterator to the next field name and returns it,
@@ -77,10 +110,7 @@ impl<'f> FieldNameIterator<'f> {
     #[inline]
     pub fn next_field_name(&mut self) -> Option<&str> {
         loop {
-            let next = match self.i {
-                Some(i) => i.checked_add(1)?,
-                None => 0,
-            };
+            let next = self.next_index()?;
             self.i = Some(next);
             match self.segments.get(next)? {
                 Segment::Name(name) => return Some(name),
@@ -351,7 +381,11 @@ where
     T: FieldGetter<'f>,
 {
     #[inline]
-    fn get_from_iter(&'f self, i: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+    fn get_from_iter(&'f self, mut i: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+        if let Some(index) = i.next_bound_index() {
+            return self.get(index)?.get_from_iter(i);
+        }
+
         let values: Vec<FieldValue<'f>> = self
             .iter()
             .filter_map(|element| element.get_from_iter(i.clone()))
@@ -745,6 +779,75 @@ mod test {
         assert_eq!(
             file.get_from_path(&path!(".hashes[i].algorithm")),
             Some(FieldValue::Vector(vec!["md5".into(), "sha1".into()]))
+        );
+    }
+
+    fn get_bound<'f>(
+        value: &'f impl FieldGetter<'f>,
+        path: &XPath,
+        bindings: &[Binding],
+    ) -> Option<FieldValue<'f>> {
+        value.get_from_iter(FieldNameIterator::with_bindings(path.segments(), bindings))
+    }
+
+    #[test]
+    fn test_bound_binder_selects_element() {
+        let file = File {
+            hashes: vec![
+                Hash {
+                    algorithm_id: 1,
+                    value: "d41d".into(),
+                },
+                Hash {
+                    algorithm_id: 3,
+                    value: "e3b0".into(),
+                },
+            ],
+        };
+        let bindings = [(b'j', 0), (b'i', 1)];
+
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[i].value"), &bindings),
+            Some("e3b0".into())
+        );
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[j].algorithm_id"), &bindings),
+            Some(1u8.into())
+        );
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[k].value"), &bindings),
+            file.get_from_path(&path!(".hashes.value"))
+        );
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[i].unknown"), &bindings),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bound_binder_out_of_range() {
+        let file = File { hashes: vec![] };
+
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[i].value"), &[(b'i', 0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bound_binder_is_used_once_in_nested_vecs() {
+        #[derive(FieldGetter)]
+        struct User {
+            groups: Vec<Vec<String>>,
+        }
+
+        let user = User {
+            groups: vec![vec!["read".into(), "write".into()], vec!["admin".into()]],
+        };
+
+        assert_eq!(
+            get_bound(&user, &path!(".groups[i]"), &[(b'i', 0)]),
+            Some(FieldValue::Vector(vec!["read".into(), "write".into()]))
         );
     }
 
