@@ -45,7 +45,7 @@ impl MatchParser {
     pub(crate) fn parse_path<S: AsRef<str>>(
         s: S,
     ) -> Result<Vec<Segment>, Box<pest::error::Error<Rule>>> {
-        let pairs = MatchParser::parse(Rule::field_path, s.as_ref())?;
+        let pairs = MatchParser::parse(Rule::path, s.as_ref())?;
         Self::parse_path_segments(pairs)
     }
 

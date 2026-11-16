@@ -256,4 +256,12 @@ mod test {
     fn test_path_rejects_leading_binder() {
         assert!(XPath::from_str("[i].file").is_err());
     }
+
+    #[test]
+    fn test_path_rejects_trailing_garbage() {
+        for invalid in [".a.b[I]", ".a.b[0]", ".a.b!", ".a.b[i]x"] {
+            assert!(XPath::from_str(invalid).is_err(), "{invalid}");
+        }
+        assert!(XPath::from_str(".a.b[i].c").is_ok());
+    }
 }
