@@ -1067,6 +1067,19 @@ mod test {
     }
 
     #[test]
+    fn test_match_nested_vector_field() {
+        let dm = DirectMatch::from_str(r#".groups.privileges == 'admin'"#).unwrap();
+        let field = FieldValue::Vector(vec![
+            FieldValue::Vector(vec!["read".into(), "write".into()]),
+            FieldValue::Vector(vec!["admin".into()]),
+        ]);
+        assert!(dm.match_value(&field).unwrap());
+
+        let field = FieldValue::Vector(vec![FieldValue::Vector(vec!["read".into()])]);
+        assert!(!dm.match_value(&field).unwrap());
+    }
+
+    #[test]
     fn test_iequals_non_string_field_is_error() {
         let dm = DirectMatch::from_str(r#".data.field iequals '42'"#).unwrap();
         assert!(dm.match_value(&42.into()).is_err());

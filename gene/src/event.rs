@@ -34,6 +34,7 @@ use crate::{FieldValue, XPath};
 /// assert_eq!(iter.next_field_name(), Some("field"));
 /// assert_eq!(iter.next_field_name(), None);
 /// ```
+#[derive(Clone)]
 pub struct FieldNameIterator<'f> {
     i: Option<usize>,
     field_names: &'f [String],
@@ -339,46 +340,25 @@ where
     }
 }
 
-macro_rules! impl_field_getter_for_vec {
-    ($($ty:ty),*) => {
-        $(
-            impl<'f> FieldGetter<'f> for Vec<$ty>
-            where
-                $ty: Into<FieldValue<'f>>,
-            {
-                #[inline]
-                fn get_from_iter(
-                    &'f self,
-                    i: FieldNameIterator<'_>,
-                ) -> Option<FieldValue<'f>> {
-                    if !i.is_terminal(){
-                        return None;
-                    }
+impl<'f, T> FieldGetter<'f> for Vec<T>
+where
+    T: FieldGetter<'f>,
+{
+    #[inline]
+    fn get_from_iter(&'f self, i: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+        let values: Vec<FieldValue<'f>> = self
+            .iter()
+            .filter_map(|element| element.get_from_iter(i.clone()))
+            .collect();
 
-                    Some(FieldValue::Vector(self.iter().map(|v| v.into()).collect()))
-                }
-            }
-        )*
-    };
+        // an empty Vec exists, but a path going through it found nothing
+        if values.is_empty() && !i.is_terminal() {
+            return None;
+        }
+
+        Some(FieldValue::Vector(values))
+    }
 }
-
-// Apply the macro for common types
-impl_field_getter_for_vec!(
-    String,
-    Cow<'f, str>,
-    &'f str,
-    i8,
-    i16,
-    i32,
-    i64,
-    u8,
-    u16,
-    u32,
-    u64,
-    f32,
-    f64,
-    bool
-);
 
 #[cfg(test)]
 mod test {
@@ -548,6 +528,99 @@ mod test {
         assert!(test_struct
             .get_from_path(&path!(".numbers.first"))
             .is_none());
+    }
+
+    #[derive(FieldGetter)]
+    struct Hash {
+        algorithm_id: u8,
+        value: String,
+    }
+
+    #[derive(FieldGetter)]
+    struct File {
+        hashes: Vec<Hash>,
+    }
+
+    #[test]
+    fn test_vec_of_structs_projects_path_on_each_element() {
+        let file = File {
+            hashes: vec![
+                Hash {
+                    algorithm_id: 1,
+                    value: "d41d".into(),
+                },
+                Hash {
+                    algorithm_id: 3,
+                    value: "e3b0".into(),
+                },
+            ],
+        };
+
+        assert_eq!(
+            file.get_from_path(&path!(".hashes.value")),
+            Some(FieldValue::Vector(vec!["d41d".into(), "e3b0".into()]))
+        );
+        assert_eq!(
+            file.get_from_path(&path!(".hashes.algorithm_id")),
+            Some(FieldValue::Vector(vec![1u8.into(), 3u8.into()]))
+        );
+        assert!(file.get_from_path(&path!(".hashes")).unwrap().is_vector());
+        assert_eq!(file.get_from_path(&path!(".hashes.unknown")), None);
+    }
+
+    #[test]
+    fn test_vec_projection_keeps_elements_having_the_field() {
+        let present = HashMap::from([("value".to_string(), "d41d".to_string())]);
+        let missing = HashMap::from([("other".to_string(), "x".to_string())]);
+        let elements = vec![present, missing];
+
+        assert_eq!(
+            elements.get_from_path(&path!(".value")),
+            Some(FieldValue::Vector(vec!["d41d".into()]))
+        );
+    }
+
+    #[test]
+    fn test_vec_projection_on_empty_vec() {
+        let file = File { hashes: vec![] };
+
+        assert_eq!(
+            file.get_from_path(&path!(".hashes")),
+            Some(FieldValue::Vector(vec![]))
+        );
+        assert_eq!(file.get_from_path(&path!(".hashes.value")), None);
+    }
+
+    #[test]
+    fn test_vec_projection_through_nested_vecs() {
+        #[derive(FieldGetter)]
+        struct Group {
+            privileges: Vec<String>,
+        }
+
+        #[derive(FieldGetter)]
+        struct User {
+            groups: Vec<Group>,
+        }
+
+        let user = User {
+            groups: vec![
+                Group {
+                    privileges: vec!["read".into(), "write".into()],
+                },
+                Group {
+                    privileges: vec!["admin".into()],
+                },
+            ],
+        };
+
+        assert_eq!(
+            user.get_from_path(&path!(".groups.privileges")),
+            Some(FieldValue::Vector(vec![
+                FieldValue::Vector(vec!["read".into(), "write".into()]),
+                FieldValue::Vector(vec!["admin".into()]),
+            ]))
+        );
     }
 
     #[test]
