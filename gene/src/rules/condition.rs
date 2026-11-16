@@ -1,6 +1,7 @@
 use super::matcher::{self, Match};
 use super::CompileError;
 use crate::engine::ScanContext;
+use crate::paths::Segment;
 use crate::Event;
 use pest::{iterators::Pairs, pratt_parser::PrattParser, Parser};
 use std::{collections::HashMap, str::FromStr};
@@ -89,6 +90,7 @@ impl Operands {
         // cheapest first so that `of` conditions short-circuit early,
         // name as tie-breaker keeps evaluation order deterministic
         pairs.sort_unstable_by(|a, b| (a.1.cost(), &a.0).cmp(&(b.1.cost(), &b.0)));
+        check_binders(&pairs)?;
         let (names, matches) = pairs.into_iter().unzip();
         Ok(Self { names, matches })
     }
@@ -127,6 +129,29 @@ impl Operands {
         }
         Ok(c)
     }
+}
+
+/// Ensures each binder follows the same array in every operand using it.
+fn check_binders(pairs: &[(String, Match)]) -> Result<(), CompileError> {
+    // binder -> (first operand using it, array it follows)
+    let mut arrays: HashMap<u8, (&str, &[Segment])> = HashMap::new();
+    for (name, m) in pairs {
+        let Match::Direct(direct) = m else {
+            continue;
+        };
+        let Some((binder, array)) = direct.binder() else {
+            continue;
+        };
+        let (first, first_array) = *arrays.entry(binder).or_insert((name, array));
+        if first_array != array {
+            return Err(CompileError::BinderConflict {
+                binder: binder.into(),
+                first: first.into(),
+                second: name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl Expr {

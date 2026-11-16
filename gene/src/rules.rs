@@ -584,6 +584,17 @@ pub enum CompileError {
     /// Syntax error in the condition, or reference to an undefined operand.
     #[error("{0}")]
     Condition(#[from] condition::ParseError),
+
+    /// A binder follows different arrays in two operands.
+    #[error("binder [{binder}] follows different arrays in {first} and {second}")]
+    BinderConflict {
+        /// The binder's letter.
+        binder: char,
+        /// First operand using the binder.
+        first: String,
+        /// Operand using the binder on another array.
+        second: String,
+    },
 }
 
 impl TryFrom<Rule> for CompiledRule {
@@ -977,6 +988,40 @@ condition: 99999999999999999999 of them
                 condition::ParseError::InvalidCount(_)
             ))
         )));
+    }
+
+    #[test]
+    fn test_binder_on_different_arrays() {
+        let test = r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+    $b: .process.file.hashes[i].algorithm_id == 2
+condition: all of them
+"#;
+
+        let d: Rule = serde_yaml::from_str(test).unwrap();
+        assert!(CompiledRule::try_from(d).is_err_and(|e| matches!(
+            e.kind,
+            ErrorKind::Compile(CompileError::BinderConflict { binder: 'i', ref first, ref second })
+                if matches!((first.as_str(), second.as_str()), ("$a", "$b") | ("$b", "$a"))
+        )));
+    }
+
+    #[test]
+    fn test_binders_on_same_or_distinct_arrays() {
+        let test = r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+    $b: .file.hashes[i].algorithm_id == 2
+    $c: .file.hashes[j].value == 'y'
+    $d: .observables[k].name == 'z'
+condition: all of them
+"#;
+
+        let d: Rule = serde_yaml::from_str(test).unwrap();
+        assert!(CompiledRule::try_from(d).is_ok());
     }
 
     #[test]

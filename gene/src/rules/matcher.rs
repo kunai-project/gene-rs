@@ -285,12 +285,30 @@ impl FromStr for IndirectMatch {
             .find(|p| matches!(p.as_rule(), Rule::indirect_field_path))
             .unwrap();
 
+        let field_path = XPath::from_str(first.as_str())?;
+        // easier to trim @ than walking through the parsed data
+        let other_field = XPath::from_str(second.as_str().trim_start_matches('@'))?;
+
+        if binder_count(&field_path) > 0 {
+            return Err(ParseError::new(INDIRECT_BINDER_ERROR, first.as_span()));
+        }
+        if binder_count(&other_field) > 0 {
+            return Err(ParseError::new(INDIRECT_BINDER_ERROR, second.as_span()));
+        }
+
         Ok(Self {
-            field_path: XPath::from_str(first.as_str())?,
-            // easier to trim @ than walking through the parsed data
-            other_field: XPath::from_str(second.as_str().trim_start_matches('@'))?,
+            field_path,
+            other_field,
         })
     }
+}
+
+const INDIRECT_BINDER_ERROR: &str = "binders are not allowed in indirect matches";
+
+fn binder_count(path: &XPath) -> usize {
+    path.iter_segments()
+        .filter(|segment| matches!(segment, Segment::Binder(_)))
+        .count()
 }
 
 impl IndirectMatch {
@@ -477,7 +495,15 @@ impl FromStr for DirectMatch {
         for pair in pairs {
             match pair.as_rule() {
                 Rule::field_path => {
-                    field_path = Some(XPath::parse(pair.as_str())?);
+                    let path = XPath::parse(pair.as_str())?;
+                    // nested binders are not supported yet
+                    if binder_count(&path) > 1 {
+                        return Err(ParseError::new(
+                            "a path accepts only one binder",
+                            pair.as_span(),
+                        ));
+                    }
+                    field_path = Some(path);
                 }
                 Rule::eq_value | Rule::numeric_value | Rule::string_value => {
                     value = Some(MatchValue::from_pair(op.unwrap(), pair)?)
@@ -510,6 +536,17 @@ macro_rules! cmp_values {
 }
 
 impl DirectMatch {
+    /// Returns the path's binder and the segments of the array it follows.
+    pub(crate) fn binder(&self) -> Option<(u8, &[Segment])> {
+        let segments = self.field_path.segments();
+        for (position, segment) in segments.iter().enumerate() {
+            if let Segment::Binder(name) = segment {
+                return Some((*name, &segments[..position]));
+            }
+        }
+        None
+    }
+
     #[inline]
     pub(crate) fn match_event<E>(&self, event: &E) -> Result<bool, Error>
     where
@@ -1381,6 +1418,35 @@ mod test {
         ] {
             assert!(DirectMatch::from_str(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn test_direct_match_rejects_multiple_binders() {
+        for invalid in [".a[i].b[j].c == 1", ".a[i].b[i].c == 1"] {
+            assert!(DirectMatch::from_str(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_indirect_match_rejects_binders() {
+        for invalid in [".a[i].b == @.c", ".a.b == @.c[i].d"] {
+            assert!(IndirectMatch::from_str(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_direct_match_binder() {
+        let dm = DirectMatch::from_str(".file.hashes[i].value == 'abc'").unwrap();
+        assert_eq!(
+            dm.binder(),
+            Some((
+                b'i',
+                &[Segment::Name("file".into()), Segment::Name("hashes".into())][..]
+            ))
+        );
+
+        let dm = DirectMatch::from_str(".file.hashes.value == 'abc'").unwrap();
+        assert_eq!(dm.binder(), None);
     }
 
     #[test]
