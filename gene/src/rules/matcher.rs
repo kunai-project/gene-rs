@@ -864,6 +864,23 @@ mod test {
     }
 
     #[test]
+    fn test_none_on_field_with_value_does_not_match() {
+        let fields = [
+            "x".into(),
+            42.into(),
+            FieldValue::Bool(true),
+            FieldValue::Some,
+            FieldValue::Vector(vec!["x".into()]),
+        ];
+        for m in [".f is none", ".f == none"] {
+            let dm = DirectMatch::from_str(m).unwrap();
+            for field in &fields {
+                assert_eq!(dm.match_value(field), Ok(false), "{m} on {field:?}");
+            }
+        }
+    }
+
+    #[test]
     fn test_type_mismatch_between_values_is_error() {
         let dm = DirectMatch::from_str(".f is true").unwrap();
         assert!(dm.match_value(&"x".into()).is_err());
