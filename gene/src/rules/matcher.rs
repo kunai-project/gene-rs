@@ -597,6 +597,14 @@ impl DirectMatch {
                     } else {
                         Err(())
                     },
+                )
+                .or(
+                    // a None field returned earlier, so this field has a value
+                    if matches!(self.value, MatchValue::None) {
+                        Ok(false)
+                    } else {
+                        Err(())
+                    },
                 ),
             Op::Gt => cmp_values!(Number, fv, >, self.value),
             Op::Gte => cmp_values!(Number, fv, >=, self.value),
