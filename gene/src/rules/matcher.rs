@@ -889,6 +889,37 @@ mod test {
     }
 
     #[test]
+    fn test_unknown_path_below_option() {
+        use crate::{FieldGetter, FieldNameIterator};
+        use gene_derive::{Event, FieldGetter};
+
+        #[derive(FieldGetter)]
+        struct Inner {
+            field: String,
+        }
+
+        #[derive(Event, FieldGetter)]
+        #[event(id = 1, source = "test".into())]
+        struct OptEvent {
+            opt: Option<Inner>,
+        }
+
+        let dm = DirectMatch::from_str(".opt.unknown == 'x'").unwrap();
+
+        // no Inner value exists to check the path against, so a typo cannot be told
+        // apart from a valid field and must not raise FieldNotFound
+        assert_eq!(dm.match_event(&OptEvent { opt: None }), Ok(false));
+
+        let some = OptEvent {
+            opt: Some(Inner { field: "x".into() }),
+        };
+        assert!(matches!(
+            dm.match_event(&some),
+            Err(Error::FieldNotFound(_))
+        ));
+    }
+
+    #[test]
     fn test_type_mismatch_between_values_is_error() {
         let dm = DirectMatch::from_str(".f is true").unwrap();
         assert!(dm.match_value(&"x".into()).is_err());
