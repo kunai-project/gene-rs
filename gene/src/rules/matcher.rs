@@ -818,11 +818,60 @@ mod test {
             .match_value(&FieldValue::Bool(false))
             .unwrap());
 
-        // we try to match None against a string so we must return an error
-        assert!(DirectMatch::from_str(r#".data is 'toast'"#)
-            .unwrap()
-            .match_value(&FieldValue::None)
-            .is_err());
+        // a field without value cannot match a string
+        assert_eq!(
+            DirectMatch::from_str(r#".data is 'toast'"#)
+                .unwrap()
+                .match_value(&FieldValue::None),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn test_none_field_does_not_match() {
+        let matches = [
+            ".f == 'x'",
+            ".f == '42'",
+            ".f == 42",
+            ".f == 0x40",
+            ".f is true",
+            ".f > 42",
+            ".f >= 42",
+            ".f < 42",
+            ".f <= 42",
+            ".f &= 0x40",
+            ".f ~= 'x'",
+            ".f imatches 'x'",
+            ".f iequals 'x'",
+            ".f contains 'x'",
+            ".f icontains 'x'",
+            ".f startswith 'x'",
+            ".f istartswith 'x'",
+            ".f endswith 'x'",
+            ".f iendswith 'x'",
+        ];
+        for m in matches {
+            let dm = DirectMatch::from_str(m).unwrap();
+            assert_eq!(dm.match_value(&FieldValue::None), Ok(false), "{m}");
+        }
+    }
+
+    #[test]
+    fn test_none_in_vector_does_not_match() {
+        let dm = DirectMatch::from_str(".f == 'x'").unwrap();
+        let field = FieldValue::Vector(vec![FieldValue::None, "y".into()]);
+        assert_eq!(dm.match_value(&field), Ok(false));
+        let field = FieldValue::Vector(vec![FieldValue::None, "x".into()]);
+        assert_eq!(dm.match_value(&field), Ok(true));
+    }
+
+    #[test]
+    fn test_type_mismatch_between_values_is_error() {
+        let dm = DirectMatch::from_str(".f is true").unwrap();
+        assert!(dm.match_value(&"x".into()).is_err());
+
+        let dm = DirectMatch::from_str(".f ~= 'x'").unwrap();
+        assert!(dm.match_value(&42.into()).is_err());
     }
 
     #[test]
@@ -968,7 +1017,7 @@ mod test {
         let dm = DirectMatch::from_str(r#".data.field iequals '42'"#).unwrap();
         assert!(dm.match_value(&42.into()).is_err());
         assert!(dm.match_value(&FieldValue::Bool(true)).is_err());
-        assert!(dm.match_value(&FieldValue::None).is_err());
+        assert_eq!(dm.match_value(&FieldValue::None), Ok(false));
     }
 
     #[test]
@@ -1037,7 +1086,7 @@ mod test {
             let dm = DirectMatch::from_str(&format!(".data.field {op} '42'")).unwrap();
             assert!(dm.match_value(&42.into()).is_err());
             assert!(dm.match_value(&FieldValue::Bool(true)).is_err());
-            assert!(dm.match_value(&FieldValue::None).is_err());
+            assert_eq!(dm.match_value(&FieldValue::None), Ok(false));
         }
     }
 
@@ -1189,7 +1238,7 @@ mod test {
             let dm = DirectMatch::from_str(&format!(".data.field {op} '42'")).unwrap();
             assert!(dm.match_value(&42.into()).is_err());
             assert!(dm.match_value(&FieldValue::Bool(true)).is_err());
-            assert!(dm.match_value(&FieldValue::None).is_err());
+            assert_eq!(dm.match_value(&FieldValue::None), Ok(false));
         }
     }
 

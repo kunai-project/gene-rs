@@ -1906,4 +1906,79 @@ condition: $a and $b
             .unwrap();
         assert!(sr.includes_detection("test"));
     }
+
+    #[test]
+    fn test_none_field_no_match_no_error() {
+        let mut e = engine(
+            r#"
+name: test
+matches:
+    $a: .f == 'x'
+condition: $a
+"#,
+        );
+        fake_event!(Dummy, id = 1, source = "test", (".f", FieldValue::None));
+        let sr = e.scan(&Dummy {}).unwrap();
+        assert!(!sr.includes_detection("test"));
+    }
+
+    #[test]
+    fn test_none_field_does_not_abort_rule() {
+        let mut e = engine(
+            r#"
+name: test
+matches:
+    $host: .host ~= 'evil'
+    $ip: .ip == '8.8.4.4'
+condition: $host or $ip
+"#,
+        );
+        fake_event!(
+            Dummy,
+            id = 1,
+            source = "test",
+            (".host", FieldValue::None),
+            (".ip", "8.8.4.4")
+        );
+        let sr = e.scan(&Dummy {}).unwrap();
+        assert!(sr.includes_detection("test"));
+    }
+
+    #[test]
+    fn test_negated_none_field_matches() {
+        let mut e = engine(
+            r#"
+name: test
+matches:
+    $a: .f == 'x'
+condition: not $a
+"#,
+        );
+        fake_event!(Dummy, id = 1, source = "test", (".f", FieldValue::None));
+        let sr = e.scan(&Dummy {}).unwrap();
+        assert!(sr.includes_detection("test"));
+    }
+
+    #[test]
+    fn test_missing_field_is_still_error() {
+        let mut e = engine(
+            r#"
+name: test
+matches:
+    $a: .missing == 'x'
+condition: $a
+"#,
+        );
+        fake_event!(Dummy, id = 1, source = "test", (".f", FieldValue::None));
+        let err = e.scan(&Dummy {}).unwrap_err();
+        assert!(!err.0.includes_detection("test"));
+        assert!(
+            matches!(
+                err.1.kind,
+                rules::ErrorKind::Eval(rules::MatchError::FieldNotFound(_))
+            ),
+            "{}",
+            err.1
+        );
+    }
 }
