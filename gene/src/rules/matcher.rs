@@ -558,15 +558,13 @@ impl DirectMatch {
             return Ok(false);
         }
 
+        // a field without value matches only `none`, it is not a type mismatch
+        if let FieldValue::None = fv {
+            return Ok(matches!(self.value, MatchValue::None));
+        }
+
         match self.op {
             Op::Eq => cmp_values!(String, fv, ==, self.value)
-                .or({
-                    if let (FieldValue::None, MatchValue::None) = (&fv, &(self.value)) {
-                        Ok(true)
-                    } else {
-                        Err(())
-                    }
-                })
                 .or(
                     if let (FieldValue::String(s), MatchValue::StringOrNumber(v, _)) =
                         (&fv, &(self.value))
