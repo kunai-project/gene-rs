@@ -156,9 +156,27 @@ impl Operands {
     where
         E: for<'e> Event<'e>,
     {
+        // an empty array binds no element, so its operands cannot match
+        if self.is_bound_to_empty_array(i, bindings) {
+            return Ok(false);
+        }
         self.matches[i]
             .match_event(event, ctx, bindings)
             .map_err(|error| OperandError { operand: i, error })
+    }
+
+    /// Whether the operand at index `i` uses a binder over an empty array.
+    fn is_bound_to_empty_array(&self, i: usize, bindings: &[Binding]) -> bool {
+        let Match::Direct(direct) = &self.matches[i] else {
+            return false;
+        };
+        let Some(bound) = direct.binder() else {
+            return false;
+        };
+        // a letter follows a single array (see `binder_arrays`)
+        bindings
+            .iter()
+            .any(|binding| binding.name == bound.name && binding.length == 0)
     }
 
     /// Whether `e` is a field missing after a binder, so the element is skipped.
@@ -413,11 +431,6 @@ impl Condition {
         }
 
         let mut bindings = self.operands.first_bindings(event)?;
-        // an empty array leaves no element to bind
-        if bindings.iter().any(|binding| binding.length == 0) {
-            return Ok(false);
-        }
-
         let mut has_evaluated = false;
         let mut missing_field = None;
         loop {

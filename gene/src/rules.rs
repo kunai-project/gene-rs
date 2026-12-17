@@ -1182,7 +1182,22 @@ condition: $a and $b
 
     #[test]
     fn test_binder_on_empty_array_does_not_match() {
-        // no element to bind, so even a negated operand cannot match
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = file_event(&[]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    #[test]
+    fn test_binder_negation_on_empty_array_matches() {
+        // no element can equal 'x', so the negation holds
         let cr = compile_rule(
             r#"
 name: test
@@ -1193,6 +1208,85 @@ condition: not $a
         );
 
         let event = file_event(&[]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_binder_negation_matches_if_some_element_differs() {
+        // the condition is evaluated per element, so `not $a` means
+        // "some element is not 'x'", not "no element is 'x'"
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+condition: not $a
+"#,
+        );
+
+        let event = file_event(&[(1, "x"), (1, "y")]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = file_event(&[(1, "x")]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    #[test]
+    fn test_binder_on_empty_array_keeps_plain_operand() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $name: .name == 'custom'
+    $h: .file.hashes[i].algorithm_id == 2
+    $v: .file.hashes[i].value == 'x'
+condition: $name or ($h and $v)
+"#,
+        );
+
+        let event = CustomPathEvent {
+            file: File { hashes: vec![] },
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    def_event!(
+        pub struct ParentFileEvent {
+            file: File,
+            parent: File,
+        }
+    );
+
+    #[test]
+    fn test_binder_on_empty_array_keeps_other_binder() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $f: .file.hashes[i].value == 'y'
+    $p: .parent.hashes[j].value == 'x'
+condition: $f or $p
+"#,
+        );
+
+        // the matching element comes last, so every element of the other array
+        // must be visited while one array is empty, whatever the odometer order
+        let event = ParentFileEvent {
+            file: file_event(&[]).file,
+            parent: file_event(&[(1, "z"), (1, "x")]).file,
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = ParentFileEvent {
+            file: file_event(&[(1, "z"), (1, "y")]).file,
+            parent: file_event(&[]).file,
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = ParentFileEvent {
+            file: file_event(&[]).file,
+            parent: file_event(&[(1, "z")]).file,
+        };
         assert_eq!(cr.match_event(&event, None), Ok(false));
     }
 
