@@ -11,9 +11,10 @@ use thiserror::Error;
 
 use crate::{
     engine::ScanContext,
+    event::Binding,
     rules,
     values::{Number, NumberError},
-    Event, FieldValue,
+    Event, FieldNameIterator, FieldValue,
 };
 
 use crate::paths::{PathError, Segment, XPath};
@@ -248,12 +249,13 @@ impl Match {
         &self,
         event: &E,
         ctx: Option<&mut ScanContext<'_, E>>,
+        bindings: &[Binding],
     ) -> Result<bool, Error>
     where
         E: for<'e> Event<'e>,
     {
         match self {
-            Self::Direct(m) => m.match_event(event),
+            Self::Direct(m) => m.match_event(event, bindings),
             Self::Indirect(m) => m.match_event(event),
             Self::Rule(m) => m.match_event(ctx),
         }
@@ -378,11 +380,20 @@ impl Op {
     }
 }
 
+/// A binder and the path of the array it follows, e.g. `i` and `.file.hashes`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundArray {
+    pub(crate) name: u8,
+    pub(crate) array: XPath,
+}
+
 /// DirectMatch represensts the needed information to perform a matching
 /// operation on a log field
 #[derive(Debug, Clone)]
 pub(crate) struct DirectMatch {
     field_path: XPath,
+    /// Binder of `field_path`, with the array it follows.
+    binder: Option<BoundArray>,
     op: Op,
     value: MatchValue,
 }
@@ -515,8 +526,10 @@ impl FromStr for DirectMatch {
         }
 
         // parser guarantees those values are available
+        let field_path = field_path.unwrap();
         let m = DirectMatch {
-            field_path: field_path.unwrap(),
+            binder: find_binder(&field_path),
+            field_path,
             op: op.unwrap(),
             value: value.unwrap(),
         };
@@ -535,24 +548,39 @@ macro_rules! cmp_values {
     };
 }
 
+/// Returns the binder of `path` and the path of the array it follows.
+fn find_binder(path: &XPath) -> Option<BoundArray> {
+    let name = path.iter_segments().find_map(|segment| match segment {
+        Segment::Binder(name) => Some(*name),
+        Segment::Name(_) => None,
+    })?;
+    let text = path.to_string_lossy();
+    // the grammar only allows `[` in binders
+    let (array, _) = text.split_once('[')?;
+    let array = XPath::parse(array).expect("the path before a binder is a valid path");
+    Some(BoundArray { name, array })
+}
+
 impl DirectMatch {
-    /// Returns the path's binder and the segments of the array it follows.
-    pub(crate) fn binder(&self) -> Option<(u8, &[Segment])> {
-        let segments = self.field_path.segments();
-        for (position, segment) in segments.iter().enumerate() {
-            if let Segment::Binder(name) = segment {
-                return Some((*name, &segments[..position]));
-            }
-        }
-        None
+    /// Returns the path's binder and the path of the array it follows.
+    pub(crate) fn binder(&self) -> Option<&BoundArray> {
+        self.binder.as_ref()
     }
 
     #[inline]
-    pub(crate) fn match_event<E>(&self, event: &E) -> Result<bool, Error>
+    pub(crate) fn match_event<E>(&self, event: &E, bindings: &[Binding]) -> Result<bool, Error>
     where
         E: for<'e> Event<'e>,
     {
-        if let Some(fvalue) = event.get_from_path(&self.field_path) {
+        // custom getters may override get_from_path, which cannot receive bindings
+        let field = match self.binder {
+            None => event.get_from_path(&self.field_path),
+            Some(_) => event.get_from_iter(FieldNameIterator::with_bindings(
+                self.field_path.segments(),
+                bindings,
+            )),
+        };
+        if let Some(fvalue) = field {
             return self
                 .match_value(&fvalue)
                 .map_err(|_| Error::IncompatibleTypes {
@@ -940,13 +968,13 @@ mod test {
 
         // no Inner value exists to check the path against, so a typo cannot be told
         // apart from a valid field and must not raise FieldNotFound
-        assert_eq!(dm.match_event(&OptEvent { opt: None }), Ok(false));
+        assert_eq!(dm.match_event(&OptEvent { opt: None }, &[]), Ok(false));
 
         let some = OptEvent {
             opt: Some(Inner { field: "x".into() }),
         };
         assert!(matches!(
-            dm.match_event(&some),
+            dm.match_event(&some, &[]),
             Err(Error::FieldNotFound(_))
         ));
     }
@@ -1439,10 +1467,10 @@ mod test {
         let dm = DirectMatch::from_str(".file.hashes[i].value == 'abc'").unwrap();
         assert_eq!(
             dm.binder(),
-            Some((
-                b'i',
-                &[Segment::Name("file".into()), Segment::Name("hashes".into())][..]
-            ))
+            Some(&BoundArray {
+                name: b'i',
+                array: XPath::parse(".file.hashes").unwrap(),
+            })
         );
 
         let dm = DirectMatch::from_str(".file.hashes.value == 'abc'").unwrap();

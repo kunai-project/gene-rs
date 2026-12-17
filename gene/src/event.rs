@@ -42,7 +42,23 @@ pub struct FieldNameIterator<'f> {
 }
 
 /// A binder name (`b'i'` for `[i]`) and the index of the array element it is bound to.
-pub(crate) type Binding = (u8, usize);
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Binding {
+    pub(crate) name: u8,
+    pub(crate) index: usize,
+    /// Length of the bound array, only used by rules to visit every element.
+    pub(crate) length: usize,
+}
+
+impl Binding {
+    pub(crate) fn new(name: u8, index: usize, length: usize) -> Self {
+        Self {
+            name,
+            index,
+            length,
+        }
+    }
+}
 
 impl<'f> From<&'f [Segment]> for FieldNameIterator<'f> {
     fn from(value: &'f [Segment]) -> Self {
@@ -85,8 +101,8 @@ impl<'f> FieldNameIterator<'f> {
         self.i = Some(next);
         self.bindings
             .iter()
-            .find(|(name, _)| name == binder)
-            .map(|(_, index)| *index)
+            .find(|binding| binding.name == *binder)
+            .map(|binding| binding.index)
     }
 
     /// Advances the iterator and returns the next field name.
@@ -804,7 +820,7 @@ mod test {
                 },
             ],
         };
-        let bindings = [(b'j', 0), (b'i', 1)];
+        let bindings = [Binding::new(b'j', 0, 2), Binding::new(b'i', 1, 2)];
 
         assert_eq!(
             get_bound(&file, &path!(".hashes[i].value"), &bindings),
@@ -829,7 +845,11 @@ mod test {
         let file = File { hashes: vec![] };
 
         assert_eq!(
-            get_bound(&file, &path!(".hashes[i].value"), &[(b'i', 0)]),
+            get_bound(
+                &file,
+                &path!(".hashes[i].value"),
+                &[Binding::new(b'i', 0, 0)]
+            ),
             None
         );
     }
@@ -846,7 +866,7 @@ mod test {
         };
 
         assert_eq!(
-            get_bound(&user, &path!(".groups[i]"), &[(b'i', 0)]),
+            get_bound(&user, &path!(".groups[i]"), &[Binding::new(b'i', 0, 2)]),
             Some(FieldValue::Vector(vec!["read".into(), "write".into()]))
         );
     }
