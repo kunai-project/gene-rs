@@ -17,8 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   allowed in field comparisons (`@.field`).
 - `CompileError::BinderConflict`: the same binder follows different arrays in
   two operands.
-- `matcher::Error::NestedArray`: a binder follows an array that is inside
-  another array without a binder (`.procs.hashes[i]` with `.procs` an array).
+- `matcher::Error::UnboundArray`: a path goes through an array without a
+  binder (`.file.hashes.value`, or `.procs.hashes[i]` with `.procs` an
+  array).
 - `Segment` (`Name` or `Binder`), exported from the crate root.
 
 ### Changed
@@ -29,8 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   field, operators used to be tried on each element (`.ips ~= 'x'` matched if
   one element matched); now only `is some`, `is none` and `== none` apply to
   an array field, every other operator (`contains` and `icontains` included)
-  gives `IncompatibleTypes`. Rewrite such matches with a binder:
-  `.ips ~= 'x'` → `.ips[i] ~= 'x'`.
+  gives `IncompatibleTypes`. A path through an array
+  (`.file.hashes.value == 'x'`) used to match on any element; it is now an
+  `UnboundArray` error. Rewrite such matches with a binder:
+  `.ips ~= 'x'` → `.ips[i] ~= 'x'`,
+  `.file.hashes.value == 'x'` → `.file.hashes[i].value == 'x'`.
 - **Behaviour change:** a `None` field value (e.g. `Option::None`) used to be
   treated as a value of type `none`, so value operators (`==`, `>`, `>=`,
   `<`, `<=`, `&=`, `~=`, `imatches`, `iequals`, `contains`, `icontains`,

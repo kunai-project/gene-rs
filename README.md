@@ -168,9 +168,10 @@ condition: $sha256 and $known
   arrays is a `BinderConflict` error.
 - A path takes at most one binder (`.a[i].b[j]` is rejected), and binders
   are not allowed in field comparisons (`@.field`).
-- A binder must follow the outermost array of its path: with
-  `.procs.hashes[i]`, if `.procs` is an array the match is a `NestedArray`
-  error (bind `.procs[i]` instead).
+- A path must not go through an array without a binder, whatever the array
+  holds: `.file.hashes.value` is an `UnboundArray` error (write
+  `.file.hashes[i].value`), and so is `.procs.hashes[i]` if `.procs` is an
+  array (bind `.procs[i]` instead).
 - `not` applies to the chosen element: `not $known` means "some hash is not
   that value, or there is no hash", not "no hash has that value".
 - An empty array binds no element: its operands are `false`, the rest of
