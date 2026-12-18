@@ -1122,7 +1122,7 @@ name: test
 matches:
     $a: .file.hashes[i].algorithm_id == 2
     $b: .file.hashes[i].value == 'x'
-    $c: .file.hashes.value == 'z'
+    $c: .file.hashes is some
 condition: all of them
 "#,
         );
@@ -1130,7 +1130,7 @@ condition: all of them
         let event = file_event(&[(2, "x"), (1, "z")]);
         assert_eq!(cr.match_event(&event, None), Ok(true));
 
-        let event = file_event(&[(2, "x"), (1, "y")]);
+        let event = file_event(&[(2, "y"), (1, "x")]);
         assert_eq!(cr.match_event(&event, None), Ok(false));
     }
 
@@ -1247,6 +1247,44 @@ condition: $name or ($h and $v)
         let event = CustomPathEvent {
             file: File { hashes: vec![] },
         };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_value_operator_on_projected_vector_is_error() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes.value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = file_event(&[(1, "x")]);
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::IncompatibleTypes {
+                path: ".file.hashes.value".into(),
+                expect: "string",
+                got: "vector",
+            }))
+        );
+    }
+
+    #[test]
+    fn test_empty_vector_field_is_some() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $some: .file.hashes is some
+    $none: .file.hashes is none
+condition: $some and not $none
+"#,
+        );
+
+        let event = file_event(&[]);
         assert_eq!(cr.match_event(&event, None), Ok(true));
     }
 

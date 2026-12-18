@@ -860,7 +860,7 @@ actions: ["do_something"]
     }
 
     #[test]
-    fn test_basic_match_scan_vector() {
+    fn test_scan_vector_field_needs_binder() {
         let mut c = Compiler::new();
 
         c.load_rules_from_str(
@@ -880,9 +880,16 @@ condition: $a
             source = "test",
             (".ip", vec!["9.9.9.9", "8.8.4.4"])
         );
-        let sr = e.scan(&Dummy {}).unwrap();
-        assert!(sr.detection_decision().is_include());
-        assert!(sr.includes_detection("test"));
+        let err = e.scan(&Dummy {}).unwrap_err();
+        assert!(!err.0.includes_detection("test"));
+        assert!(
+            matches!(
+                err.1.kind,
+                rules::ErrorKind::Eval(rules::MatchError::IncompatibleTypes { .. })
+            ),
+            "{}",
+            err.1
+        );
     }
 
     #[test]

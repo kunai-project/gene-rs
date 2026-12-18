@@ -609,15 +609,6 @@ impl DirectMatch {
 
         let fv = compat.as_ref().unwrap_or(tgt);
 
-        if let FieldValue::Vector(v) = fv {
-            for fv in v.iter() {
-                if self.match_value(fv)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-
         // a field without value matches only `none`, it is not a type mismatch
         if let FieldValue::None = fv {
             return Ok(matches!(self.value, MatchValue::None));
@@ -923,15 +914,6 @@ mod test {
     }
 
     #[test]
-    fn test_none_in_vector_does_not_match() {
-        let dm = DirectMatch::from_str(".f == 'x'").unwrap();
-        let field = FieldValue::Vector(vec![FieldValue::None, "y".into()]);
-        assert_eq!(dm.match_value(&field), Ok(false));
-        let field = FieldValue::Vector(vec![FieldValue::None, "x".into()]);
-        assert_eq!(dm.match_value(&field), Ok(true));
-    }
-
-    #[test]
     fn test_none_on_field_with_value_does_not_match() {
         let fields = [
             "x".into(),
@@ -944,6 +926,66 @@ mod test {
             let dm = DirectMatch::from_str(m).unwrap();
             for field in &fields {
                 assert_eq!(dm.match_value(field), Ok(false), "{m} on {field:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_vector_field_is_a_value() {
+        // an empty vector or one holding None is still a value, so an
+        // optional vector field can be matched and `is some` == `not is none`
+        let fields = [
+            FieldValue::Vector(vec![]),
+            FieldValue::Vector(vec![FieldValue::None]),
+            FieldValue::Vector(vec![FieldValue::None, "x".into()]),
+        ];
+        let is_some = DirectMatch::from_str(".f is some").unwrap();
+        for field in &fields {
+            assert_eq!(is_some.match_value(field), Ok(true), "is some on {field:?}");
+        }
+        for m in [".f is none", ".f == none"] {
+            let dm = DirectMatch::from_str(m).unwrap();
+            for field in &fields {
+                assert_eq!(dm.match_value(field), Ok(false), "{m} on {field:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_value_operator_on_vector_field_is_error() {
+        // per-element matching goes through binders: `.f[i] == 'x'`
+        let matches = [
+            ".f == 'x'",
+            ".f == '42'",
+            ".f == 42",
+            ".f is true",
+            ".f > 42",
+            ".f >= 42",
+            ".f < 42",
+            ".f <= 42",
+            ".f &= 0x40",
+            ".f ~= 'x'",
+            ".f imatches 'x'",
+            ".f iequals 'x'",
+            ".f contains 'x'",
+            ".f icontains 'x'",
+            ".f startswith 'x'",
+            ".f istartswith 'x'",
+            ".f endswith 'x'",
+            ".f iendswith 'x'",
+        ];
+        let fields = [
+            FieldValue::Vector(vec![]),
+            FieldValue::Vector(vec!["x".into()]),
+            FieldValue::Vector(vec![42.into()]),
+            FieldValue::Vector(vec![FieldValue::Bool(true)]),
+            FieldValue::Vector(vec![FieldValue::None, "x".into()]),
+            FieldValue::Vector(vec![FieldValue::Vector(vec!["x".into()])]),
+        ];
+        for m in matches {
+            let dm = DirectMatch::from_str(m).unwrap();
+            for field in &fields {
+                assert_eq!(dm.match_value(field), Err(()), "{m} on {field:?}");
             }
         }
     }
@@ -1118,28 +1160,6 @@ mod test {
     }
 
     #[test]
-    fn test_iequals_vector_field() {
-        let dm = DirectMatch::from_str(r#".data.field iequals 'bash'"#).unwrap();
-        let field = FieldValue::Vector(vec!["sh".into(), "BASH".into()]);
-        assert!(dm.match_value(&field).unwrap());
-        let field = FieldValue::Vector(vec!["sh".into(), "zsh".into()]);
-        assert!(!dm.match_value(&field).unwrap());
-    }
-
-    #[test]
-    fn test_match_nested_vector_field() {
-        let dm = DirectMatch::from_str(r#".groups.privileges == 'admin'"#).unwrap();
-        let field = FieldValue::Vector(vec![
-            FieldValue::Vector(vec!["read".into(), "write".into()]),
-            FieldValue::Vector(vec!["admin".into()]),
-        ]);
-        assert!(dm.match_value(&field).unwrap());
-
-        let field = FieldValue::Vector(vec![FieldValue::Vector(vec!["read".into()])]);
-        assert!(!dm.match_value(&field).unwrap());
-    }
-
-    #[test]
     fn test_iequals_non_string_field_is_error() {
         let dm = DirectMatch::from_str(r#".data.field iequals '42'"#).unwrap();
         assert!(dm.match_value(&42.into()).is_err());
@@ -1193,17 +1213,6 @@ mod test {
             let dm = DirectMatch::from_str(&format!(".data.field {op} '0x40'")).unwrap();
             assert!(dm.match_value(&"flags=0x40".into()).unwrap());
             assert!(!dm.match_value(&"64".into()).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_contains_vector_field() {
-        for op in ["contains", "icontains"] {
-            let dm = DirectMatch::from_str(&format!(".data.field {op} 'bash'")).unwrap();
-            let field = FieldValue::Vector(vec!["sh".into(), "/bin/bash".into()]);
-            assert!(dm.match_value(&field).unwrap());
-            let field = FieldValue::Vector(vec!["sh".into(), "zsh".into()]);
-            assert!(!dm.match_value(&field).unwrap());
         }
     }
 
@@ -1345,17 +1354,6 @@ mod test {
             let dm = DirectMatch::from_str(&format!(".data.field {op} '0x40'")).unwrap();
             assert!(dm.match_value(&"flags=0x40".into()).unwrap());
             assert!(!dm.match_value(&"64".into()).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_startswith_endswith_vector_field() {
-        for op in PREFIX_SUFFIX_OPS {
-            let dm = DirectMatch::from_str(&format!(".data.field {op} 'bash'")).unwrap();
-            let field = FieldValue::Vector(vec!["sh".into(), "bash".into()]);
-            assert!(dm.match_value(&field).unwrap());
-            let field = FieldValue::Vector(vec!["sh".into(), "zsh".into()]);
-            assert!(!dm.match_value(&field).unwrap());
         }
     }
 
