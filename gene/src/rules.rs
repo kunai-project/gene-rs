@@ -1391,6 +1391,69 @@ condition: $a
     }
 
     #[derive(Debug, FieldGetter)]
+    struct Proc {
+        hashes: Vec<Hash>,
+    }
+
+    def_event!(
+        pub struct ProcsEvent {
+            procs: Vec<Proc>,
+        }
+    );
+
+    #[test]
+    fn test_binder_behind_unbound_array() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .procs.hashes[i].value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = ProcsEvent {
+            procs: vec![
+                Proc {
+                    hashes: file_event(&[(1, "x"), (1, "y")]).file.hashes,
+                },
+                Proc {
+                    hashes: file_event(&[(1, "z")]).file.hashes,
+                },
+            ],
+        };
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::NestedArray(
+                ".procs.hashes".into()
+            )))
+        );
+    }
+
+    def_event!(
+        pub struct MatrixEvent {
+            matrix: Vec<Vec<String>>,
+        }
+    );
+
+    #[test]
+    fn test_binder_on_vector_of_vectors() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .matrix[i] is some
+condition: $a
+"#,
+        );
+
+        let event = MatrixEvent {
+            matrix: vec![vec!["x".into()], vec![]],
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[derive(Debug, FieldGetter)]
     struct MapFile {
         hashes: Vec<HashMap<String, String>>,
     }

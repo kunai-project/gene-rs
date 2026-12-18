@@ -157,6 +157,9 @@ pub enum Error {
         /// Type of the event field.
         got: &'static str,
     },
+    /// The bound array is inside an array without a binder.
+    #[error("field={0} is inside an unbound array, bind the outer one")]
+    NestedArray(String),
     /// A dependency failed; wraps its error.
     #[error("dependency: {0}")]
     Rule(Box<rules::Error>),

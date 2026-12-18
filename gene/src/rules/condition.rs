@@ -2,7 +2,7 @@ use super::matcher::{self, BoundArray, Match};
 use super::CompileError;
 use crate::engine::ScanContext;
 use crate::event::Binding;
-use crate::{Event, FieldValue};
+use crate::{Event, FieldNameIterator, FieldValue, Segment, XPath};
 use pest::{iterators::Pairs, pratt_parser::PrattParser, Parser};
 use std::{collections::HashMap, str::FromStr};
 use thiserror::Error;
@@ -197,6 +197,16 @@ impl Operands {
         for bound in &self.binders {
             match event.get_from_path(&bound.array) {
                 Some(FieldValue::Vector(elements)) => {
+                    // a vector of vectors is either a real Vec<Vec<T>> or an
+                    // array projected through an unbound outer array
+                    let has_vector = elements
+                        .iter()
+                        .any(|element| matches!(element, FieldValue::Vector(_)));
+                    if has_vector && has_unbound_outer_array(event, &bound.array) {
+                        return Err(matcher::Error::NestedArray(
+                            bound.array.to_string_lossy().into(),
+                        ));
+                    }
                     bindings.push(Binding::new(bound.name, 0, elements.len()))
                 }
                 Some(other) => {
@@ -215,6 +225,28 @@ impl Operands {
         }
         Ok(bindings)
     }
+}
+
+/// Returns true if a field strictly above `array` is a vector in `event`.
+fn has_unbound_outer_array<E>(event: &E, array: &XPath) -> bool
+where
+    E: for<'e> Event<'e>,
+{
+    let segments = array.segments();
+    // a bound parent would read as an unbound projection here, nested binders need a different check
+    debug_assert!(
+        !segments
+            .iter()
+            .any(|segment| matches!(segment, Segment::Binder(_))),
+        "array path must not contain binders"
+    );
+    for end in 1..segments.len() {
+        let parent = FieldNameIterator::from(&segments[..end]);
+        if matches!(event.get_from_iter(parent), Some(FieldValue::Vector(_))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns each binder with the array it follows, ensuring every operand
