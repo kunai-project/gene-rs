@@ -362,7 +362,7 @@ where
             return Err(Error::UnboundArray(array));
         }
     }
-    field.ok_or(Error::FieldNotFound(path.to_string_lossy().into()))
+    field.ok_or_else(|| Error::FieldNotFound(path.to_string_lossy().into()))
 }
 
 impl IndirectMatch {
@@ -622,9 +622,7 @@ impl DirectMatch {
                     self.field_path.segments(),
                     bindings,
                 ))
-                .ok_or(Error::FieldNotFound(
-                    self.field_path.to_string_lossy().into(),
-                ))?,
+                .ok_or_else(|| Error::FieldNotFound(self.field_path.to_string_lossy().into()))?,
         };
         self.match_value(&fvalue)
             .map_err(|_| Error::IncompatibleTypes {
