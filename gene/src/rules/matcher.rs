@@ -202,16 +202,23 @@ impl Match {
     /// Rough relative evaluation cost, used to evaluate cheap operands first.
     pub(crate) const fn cost(&self) -> u8 {
         match self {
-            // scans the whole field, unlike equality
-            Self::Direct(d) if matches!(d.op, Op::Contains | Op::IContains) => 2,
-            Self::Direct(d) => match d.value {
-                MatchValue::Bool(_)
-                | MatchValue::Number(_)
-                | MatchValue::Some
-                | MatchValue::None => 0,
-                MatchValue::String(_) | MatchValue::StringOrNumber(..) => 1,
-                MatchValue::Regex(_) => 3,
-            },
+            Self::Direct(d) => {
+                // scans the whole field, unlike equality
+                let cost = if matches!(d.op, Op::Contains | Op::IContains) {
+                    2
+                } else {
+                    match d.value {
+                        MatchValue::Bool(_)
+                        | MatchValue::Number(_)
+                        | MatchValue::Some
+                        | MatchValue::None => 0,
+                        MatchValue::String(_) | MatchValue::StringOrNumber(..) => 1,
+                        MatchValue::Regex(_) => 3,
+                    }
+                };
+                // plain operands run first so a false one ends each element pass early
+                cost + d.binder.is_some() as u8
+            }
             Self::Indirect(_) => 2,
             Self::Rule(_) => 4,
         }
@@ -1383,6 +1390,14 @@ mod test {
                 "{op} must cost less than matches"
             );
         }
+    }
+
+    #[test]
+    fn test_bound_operand_costs_more_than_plain() {
+        assert!(
+            direct_match_cost(".file.hashes.value == 'x'")
+                < direct_match_cost(".file.hashes[i].value == 'x'")
+        );
     }
 
     #[test]
