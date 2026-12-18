@@ -6,8 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Binders to match array items: `[x]`, one lowercase letter, names one
+  element of the array it follows (`.file.hashes[i].value == 'abc'`).
+  Operands using the same binder are evaluated on the same element; the rule
+  matches if some choice of elements makes the condition true. An empty array
+  binds no element: its operands are `false`, the rest of the condition is
+  still evaluated. A path takes at most one binder, and binders are not
+  allowed in field comparisons (`@.field`).
+- `CompileError::BinderConflict`: the same binder follows different arrays in
+  two operands.
+- `Segment` (`Name` or `Binder`), exported from the crate root.
+
 ### Changed
 
+- **Breaking:** `XPath::segments` and `XPath::iter_segments` return
+  `Segment`s instead of `String`s.
+- **Breaking:** array items are matched through binders only. On an array
+  field, operators used to be tried on each element (`.ips ~= 'x'` matched if
+  one element matched); now only `is some`, `is none` and `== none` apply to
+  an array field, every other operator (`contains` and `icontains` included)
+  gives `IncompatibleTypes`. Rewrite such matches with a binder:
+  `.ips ~= 'x'` → `.ips[i] ~= 'x'`.
 - **Behaviour change:** a `None` field value (e.g. `Option::None`) used to be
   treated as a value of type `none`, so value operators (`==`, `>`, `>=`,
   `<`, `<=`, `&=`, `~=`, `imatches`, `iequals`, `contains`, `icontains`,
