@@ -156,27 +156,9 @@ impl Operands {
     where
         E: for<'e> Event<'e>,
     {
-        // an empty array binds no element, so its operands cannot match
-        if self.is_bound_to_empty_array(i, bindings) {
-            return Ok(false);
-        }
         self.matches[i]
             .match_event(event, ctx, bindings)
             .map_err(|error| OperandError { operand: i, error })
-    }
-
-    /// Whether the operand at index `i` uses a binder over an empty array.
-    fn is_bound_to_empty_array(&self, i: usize, bindings: &[Binding]) -> bool {
-        let Match::Direct(direct) = &self.matches[i] else {
-            return false;
-        };
-        let Some(bound) = direct.binder() else {
-            return false;
-        };
-        // a letter follows a single array (see `binder_arrays`)
-        bindings
-            .iter()
-            .any(|binding| binding.name == bound.name && binding.length == 0)
     }
 
     /// Whether `e` is a field missing after a binder, so the element is skipped.
@@ -427,7 +409,31 @@ impl Condition {
 
     /// Evaluates the condition on `event`. With binders, the condition matches
     /// if it is true for some assignment of array elements to binders.
+    // the binder loop lives in its own function so this one stays small
+    // enough to be inlined for rules without binders
     pub(crate) fn compute_for_event<E>(
+        &self,
+        event: &E,
+        ctx: Option<&mut ScanContext<'_, E>>,
+    ) -> Result<bool, matcher::Error>
+    where
+        E: for<'e> Event<'e>,
+    {
+        if self.operands.binders.is_empty() {
+            return self
+                .expr
+                .compute_for_event(event, &self.operands, ctx, &[])
+                .map_err(|e| e.error);
+        }
+
+        self.compute_for_each_assignment(event, ctx)
+    }
+
+    /// Evaluates the condition for each assignment of array elements to
+    /// binders, until one makes it true.
+    // never inlined: merged back into compute_for_event, it would prevent that one from inlining
+    #[inline(never)]
+    fn compute_for_each_assignment<E>(
         &self,
         event: &E,
         mut ctx: Option<&mut ScanContext<'_, E>>,
@@ -435,14 +441,6 @@ impl Condition {
     where
         E: for<'e> Event<'e>,
     {
-        let binders: &Vec<BoundArray> = &self.operands.binders;
-        if binders.is_empty() {
-            return self
-                .expr
-                .compute_for_event(event, &self.operands, ctx, &[])
-                .map_err(|e| e.error);
-        }
-
         let mut bindings = self.operands.first_bindings(event)?;
         let mut has_evaluated = false;
         let mut missing_field = None;

@@ -325,6 +325,8 @@ fn binder_count(path: &XPath) -> usize {
 }
 
 /// Returns the first array strictly above `path` in `event`, if any.
+// cold: only reached after a failed lookup, keeps it out of the inlined hot path
+#[cold]
 pub(crate) fn unbound_parent_array<E>(event: &E, path: &XPath) -> Option<String>
 where
     E: for<'e> Event<'e>,
@@ -350,19 +352,25 @@ where
     None
 }
 
-/// Gets the field at a path without binders, which must not go through an array.
-fn get_unbound_field<'e, E>(event: &'e E, path: &XPath) -> Result<FieldValue<'e>, Error>
+/// Fails if `path`, which has no binder, goes through an array in `event`.
+/// `field` is the value found at `path`.
+// borrows `field`: moving the value into a `Result` costs a slow copy per lookup
+fn check_no_unbound_array<E>(
+    event: &E,
+    path: &XPath,
+    field: Option<&FieldValue>,
+) -> Result<(), Error>
 where
-    E: for<'a> Event<'a>,
+    E: for<'e> Event<'e>,
 {
-    let field = event.get_from_path(path);
     // a path through an unbound array always yields a projected vector or nothing
-    if matches!(field, None | Some(FieldValue::Vector(_))) {
-        if let Some(array) = unbound_parent_array(event, path) {
-            return Err(Error::UnboundArray(array));
-        }
+    if !matches!(field, None | Some(FieldValue::Vector(_))) {
+        return Ok(());
     }
-    field.ok_or_else(|| Error::FieldNotFound(path.to_string_lossy().into()))
+    match unbound_parent_array(event, path) {
+        Some(array) => Err(Error::UnboundArray(array)),
+        None => Ok(()),
+    }
 }
 
 impl IndirectMatch {
@@ -370,8 +378,22 @@ impl IndirectMatch {
     where
         E: for<'e> Event<'e>,
     {
-        let src = get_unbound_field(event, &self.field_path)?;
-        let tgt = get_unbound_field(event, &self.other_field)?;
+        let src = event.get_from_path(&self.field_path);
+        check_no_unbound_array(event, &self.field_path, src.as_ref())?;
+        let Some(src) = src else {
+            return Err(Error::FieldNotFound(
+                self.field_path.to_string_lossy().into(),
+            ));
+        };
+
+        let tgt = event.get_from_path(&self.other_field);
+        check_no_unbound_array(event, &self.other_field, tgt.as_ref())?;
+        let Some(tgt) = tgt else {
+            return Err(Error::FieldNotFound(
+                self.other_field.to_string_lossy().into(),
+            ));
+        };
+
         Ok(src == tgt)
     }
 }
@@ -615,15 +637,31 @@ impl DirectMatch {
         E: for<'e> Event<'e>,
     {
         // custom getters may override get_from_path, which cannot receive bindings
-        let fvalue = match self.binder {
-            None => get_unbound_field(event, &self.field_path)?,
-            Some(_) => event
-                .get_from_iter(FieldNameIterator::with_bindings(
+        let field = match &self.binder {
+            None => event.get_from_path(&self.field_path),
+            Some(bound) => {
+                // an empty array binds no element, so its operands cannot match (checked here, not per operand: it slowed rules without binders)
+                let is_empty_array = bindings
+                    .iter()
+                    .any(|binding| binding.name == bound.name && binding.length == 0);
+                if is_empty_array {
+                    return Ok(false);
+                }
+                event.get_from_iter(FieldNameIterator::with_bindings(
                     self.field_path.segments(),
                     bindings,
                 ))
-                .ok_or_else(|| Error::FieldNotFound(self.field_path.to_string_lossy().into()))?,
+            }
         };
+        if self.binder.is_none() {
+            check_no_unbound_array(event, &self.field_path, field.as_ref())?;
+        }
+        let Some(fvalue) = field else {
+            return Err(Error::FieldNotFound(
+                self.field_path.to_string_lossy().into(),
+            ));
+        };
+
         self.match_value(&fvalue)
             .map_err(|_| Error::IncompatibleTypes {
                 path: self.field_path.to_string_lossy().into(),
