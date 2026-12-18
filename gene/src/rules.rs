@@ -746,7 +746,7 @@ mod test {
             impl<'f> FieldGetter<'f> for $name{
 
                 fn get_from_iter(&self, _: FieldNameIterator<'_>) -> Option<$crate::FieldValue<'_>>{
-                    unimplemented!()
+                    None
                 }
 
                 fn get_from_path(&self, path: &crate::XPath) -> Option<$crate::FieldValue<'_>> {
@@ -1251,25 +1251,30 @@ condition: $name or ($h and $v)
     }
 
     #[test]
-    fn test_value_operator_on_projected_vector_is_error() {
-        let cr = compile_rule(
-            r#"
-name: test
-matches:
-    $a: .file.hashes.value == 'x'
-condition: $a
-"#,
-        );
+    fn test_path_through_unbound_array_is_error() {
+        let matches = [
+            ".file.hashes.value is some",
+            ".file.hashes.value is none",
+            ".file.hashes.value == 'x'",
+            ".file.hashes.unknown == 'x'",
+        ];
+        // the rule is wrong whatever the array holds
+        let events = [file_event(&[]), file_event(&[(1, "x")])];
 
-        let event = file_event(&[(1, "x")]);
-        assert_eq!(
-            cr.match_event(&event, None).map_err(|e| e.kind),
-            Err(ErrorKind::Eval(matcher::Error::IncompatibleTypes {
-                path: ".file.hashes.value".into(),
-                expect: "string",
-                got: "vector",
-            }))
-        );
+        for m in matches {
+            let cr = compile_rule(&format!(
+                "name: test\nmatches:\n    $a: {m}\ncondition: $a\n"
+            ));
+            for event in &events {
+                assert_eq!(
+                    cr.match_event(event, None).map_err(|e| e.kind),
+                    Err(ErrorKind::Eval(matcher::Error::UnboundArray(
+                        ".file.hashes".into()
+                    ))),
+                    "{m} on {event:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1326,6 +1331,29 @@ condition: $f or $p
             parent: file_event(&[(1, "z")]).file,
         };
         assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    #[test]
+    fn test_field_comparison_through_unbound_array_is_error() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes.value == @.parent.hashes.value
+condition: $a
+"#,
+        );
+
+        let event = ParentFileEvent {
+            file: file_event(&[(1, "x")]).file,
+            parent: file_event(&[(1, "x")]).file,
+        };
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::UnboundArray(
+                ".file.hashes".into()
+            )))
+        );
     }
 
     #[test]
@@ -1412,7 +1440,7 @@ condition: $a
 "#,
         );
 
-        let event = ProcsEvent {
+        let procs = ProcsEvent {
             procs: vec![
                 Proc {
                     hashes: file_event(&[(1, "x"), (1, "y")]).file.hashes,
@@ -1422,12 +1450,17 @@ condition: $a
                 },
             ],
         };
-        assert_eq!(
-            cr.match_event(&event, None).map_err(|e| e.kind),
-            Err(ErrorKind::Eval(matcher::Error::NestedArray(
-                ".procs.hashes".into()
-            )))
-        );
+        // the rule is wrong whatever the outer array holds
+        let no_procs = ProcsEvent { procs: vec![] };
+        for event in [&procs, &no_procs] {
+            assert_eq!(
+                cr.match_event(event, None).map_err(|e| e.kind),
+                Err(ErrorKind::Eval(matcher::Error::UnboundArray(
+                    ".procs".into()
+                ))),
+                "{event:?}"
+            );
+        }
     }
 
     def_event!(
@@ -1449,6 +1482,23 @@ condition: $a
 
         let event = MatrixEvent {
             matrix: vec![vec!["x".into()], vec![]],
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_vector_of_vectors_field_is_some() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .matrix is some
+condition: $a
+"#,
+        );
+
+        let event = MatrixEvent {
+            matrix: vec![vec!["x".into()]],
         };
         assert_eq!(cr.match_event(&event, None), Ok(true));
     }

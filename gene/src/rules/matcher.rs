@@ -157,9 +157,10 @@ pub enum Error {
         /// Type of the event field.
         got: &'static str,
     },
-    /// The bound array is inside an array without a binder.
-    #[error("field={0} is inside an unbound array, bind the outer one")]
-    NestedArray(String),
+    /// A path goes through an array without a binder (`.hashes.value`
+    /// instead of `.hashes[i].value`).
+    #[error("path goes through array={0} without a binder")]
+    UnboundArray(String),
     /// A dependency failed; wraps its error.
     #[error("dependency: {0}")]
     Rule(Box<rules::Error>),
@@ -323,23 +324,54 @@ fn binder_count(path: &XPath) -> usize {
         .count()
 }
 
+/// Returns the first array strictly above `path` in `event`, if any.
+pub(crate) fn unbound_parent_array<E>(event: &E, path: &XPath) -> Option<String>
+where
+    E: for<'e> Event<'e>,
+{
+    let segments = path.segments();
+    // a bound parent would read as an unbound projection here, nested binders need a different check
+    debug_assert!(
+        !segments
+            .iter()
+            .any(|segment| matches!(segment, Segment::Binder(_))),
+        "path must not contain binders"
+    );
+    for end in 1..segments.len() {
+        let parent = FieldNameIterator::from(&segments[..end]);
+        if matches!(event.get_from_iter(parent), Some(FieldValue::Vector(_))) {
+            let names = segments[..end].iter().map(|segment| match segment {
+                Segment::Name(name) => format!(".{name}"),
+                Segment::Binder(letter) => format!("[{}]", *letter as char),
+            });
+            return Some(names.collect());
+        }
+    }
+    None
+}
+
+/// Gets the field at a path without binders, which must not go through an array.
+fn get_unbound_field<'e, E>(event: &'e E, path: &XPath) -> Result<FieldValue<'e>, Error>
+where
+    E: for<'a> Event<'a>,
+{
+    let field = event.get_from_path(path);
+    // a path through an unbound array always yields a projected vector or nothing
+    if matches!(field, None | Some(FieldValue::Vector(_))) {
+        if let Some(array) = unbound_parent_array(event, path) {
+            return Err(Error::UnboundArray(array));
+        }
+    }
+    field.ok_or(Error::FieldNotFound(path.to_string_lossy().into()))
+}
+
 impl IndirectMatch {
     pub(crate) fn match_event<E>(&self, event: &E) -> Result<bool, Error>
     where
         E: for<'e> Event<'e>,
     {
-        let src = event
-            .get_from_path(&self.field_path)
-            .ok_or(Error::FieldNotFound(
-                self.field_path.to_string_lossy().into(),
-            ))?;
-
-        let tgt = event
-            .get_from_path(&self.other_field)
-            .ok_or(Error::FieldNotFound(
-                self.other_field.to_string_lossy().into(),
-            ))?;
-
+        let src = get_unbound_field(event, &self.field_path)?;
+        let tgt = get_unbound_field(event, &self.other_field)?;
         Ok(src == tgt)
     }
 }
@@ -583,25 +615,23 @@ impl DirectMatch {
         E: for<'e> Event<'e>,
     {
         // custom getters may override get_from_path, which cannot receive bindings
-        let field = match self.binder {
-            None => event.get_from_path(&self.field_path),
-            Some(_) => event.get_from_iter(FieldNameIterator::with_bindings(
-                self.field_path.segments(),
-                bindings,
-            )),
+        let fvalue = match self.binder {
+            None => get_unbound_field(event, &self.field_path)?,
+            Some(_) => event
+                .get_from_iter(FieldNameIterator::with_bindings(
+                    self.field_path.segments(),
+                    bindings,
+                ))
+                .ok_or(Error::FieldNotFound(
+                    self.field_path.to_string_lossy().into(),
+                ))?,
         };
-        if let Some(fvalue) = field {
-            return self
-                .match_value(&fvalue)
-                .map_err(|_| Error::IncompatibleTypes {
-                    path: self.field_path.to_string_lossy().into(),
-                    expect: self.value.type_str(),
-                    got: fvalue.type_str(),
-                });
-        }
-        Err(Error::FieldNotFound(
-            self.field_path.to_string_lossy().into(),
-        ))
+        self.match_value(&fvalue)
+            .map_err(|_| Error::IncompatibleTypes {
+                path: self.field_path.to_string_lossy().into(),
+                expect: self.value.type_str(),
+                got: fvalue.type_str(),
+            })
     }
 
     #[inline]

@@ -810,7 +810,7 @@ mod test {
             impl<'f> FieldGetter<'f> for $name{
 
                 fn get_from_iter(&'f self, _: FieldNameIterator<'_>) -> Option<$crate::FieldValue<'f>>{
-                    unimplemented!()
+                    None
                 }
 
                 fn get_from_path(&self, path: &crate::XPath) -> Option<$crate::FieldValue<'_>> {
@@ -1192,7 +1192,7 @@ name: match.all
 
     impl<'f> FieldGetter<'f> for Recorder {
         fn get_from_iter(&'f self, _: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
-            unimplemented!()
+            None
         }
 
         fn get_from_path(&self, path: &crate::XPath) -> Option<FieldValue<'_>> {
