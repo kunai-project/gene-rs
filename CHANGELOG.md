@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   allowed in field comparisons (`@.field`).
 - `CompileError::BinderConflict`: the same binder follows different arrays in
   two operands.
+- `matcher::Error::NestedArray`: a binder follows an array that is inside
+  another array without a binder (`.procs.hashes[i]` with `.procs` an array).
 - `Segment` (`Name` or `Binder`), exported from the crate root.
 
 ### Changed
