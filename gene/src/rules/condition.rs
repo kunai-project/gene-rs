@@ -171,7 +171,7 @@ impl Operands {
     }
 
     /// Returns each binder bound to the first element of its array in `event`.
-    fn first_bindings<E>(&self, event: &E) -> Result<Vec<Binding>, matcher::Error>
+    fn first_bindings<E>(&self, event: &E) -> Result<Bindings, matcher::Error>
     where
         E: for<'e> Event<'e>,
     {
@@ -193,7 +193,29 @@ impl Operands {
                 None => return Err(matcher::missing_field_error(event, &bound.array, &[])),
             }
         }
-        Ok(bindings)
+        Ok(Bindings(bindings))
+    }
+}
+
+/// The array element each binder is bound to.
+struct Bindings(Vec<Binding>);
+
+impl Bindings {
+    fn as_slice(&self) -> &[Binding] {
+        &self.0
+    }
+
+    /// Moves to the next combination of element indexes, like an odometer.
+    /// Returns `false` once every combination was visited.
+    fn next_assignment(&mut self) -> bool {
+        for binding in self.0.iter_mut() {
+            binding.index += 1;
+            if binding.index < binding.length {
+                return true;
+            }
+            binding.index = 0;
+        }
+        false
     }
 }
 
@@ -224,19 +246,6 @@ fn binder_arrays(pairs: &[(String, Match)]) -> Result<Vec<BoundArray>, CompileEr
         }
     }
     Ok(arrays.into_iter().map(|(bound, _)| bound).collect())
-}
-
-/// Moves `bindings` to the next combination of element indexes, like an
-/// odometer. Returns `false` once every combination was visited.
-fn next_assignment(bindings: &mut [Binding]) -> bool {
-    for binding in bindings.iter_mut() {
-        binding.index += 1;
-        if binding.index < binding.length {
-            return true;
-        }
-        binding.index = 0;
-    }
-    false
 }
 
 impl Expr {
@@ -430,9 +439,12 @@ impl Condition {
         let mut has_evaluated = false;
         let mut missing_field = None;
         loop {
-            let result =
-                self.expr
-                    .compute_for_event(event, &self.operands, ctx.as_deref_mut(), &bindings);
+            let result = self.expr.compute_for_event(
+                event,
+                &self.operands,
+                ctx.as_deref_mut(),
+                bindings.as_slice(),
+            );
             match result {
                 Ok(true) => return Ok(true),
                 Ok(false) => has_evaluated = true,
@@ -440,7 +452,7 @@ impl Condition {
                 Err(e) if self.operands.is_missing_bound_field(&e) => missing_field = Some(e.error),
                 Err(e) => return Err(e.error),
             }
-            if !next_assignment(&mut bindings) {
+            if !bindings.next_assignment() {
                 break;
             }
         }
