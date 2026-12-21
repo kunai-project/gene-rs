@@ -308,11 +308,175 @@ fn bench_dependency_rules(c: &mut Criterion) {
     group.finish();
 }
 
+// File events shaped like OCSF's, with an array of hash objects.
+#[derive(Debug, FieldGetter)]
+struct FileHash {
+    algorithm_id: i64,
+    value: String,
+}
+
+#[derive(Debug, FieldGetter)]
+struct File {
+    name: String,
+    hashes: Vec<FileHash>,
+}
+
+#[derive(Debug, Event, FieldGetter)]
+#[event(id = 1, source = Cow::from("bench"))]
+struct FileEvent {
+    file: File,
+}
+
+const MD5: i64 = 1;
+const SHA1: i64 = 2;
+const SHA256: i64 = 3;
+
+// Every lookup goes through `.file.hashes`, with binders tying the
+// algorithm to the value of the same element.
+const ARRAY_RULES: &str = r#"
+name: known.md5
+matches:
+    $alg: .file.hashes[i].algorithm_id == 1
+    $val: .file.hashes[i].value == '44d88612fea8a8f36de82e1278abb02f'
+condition: $alg and $val
+---
+name: known.sha256
+matches:
+    $alg: .file.hashes[i].algorithm_id == 3
+    $val: .file.hashes[i].value == '275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f'
+condition: $alg and $val
+---
+name: any.known.hash
+matches:
+    $val: .file.hashes[i].value == '3395856ce81f2b7382dee72602f798b642f14140'
+condition: $val
+---
+name: sha1.prefix
+matches:
+    $alg: .file.hashes[i].algorithm_id == 2
+    $val: .file.hashes[i].value ~= '^0000'
+condition: $alg and $val
+---
+name: md5.not.known
+matches:
+    $alg: .file.hashes[i].algorithm_id == 1
+    $val: .file.hashes[i].value == '44d88612fea8a8f36de82e1278abb02f'
+condition: $alg and not $val
+"#;
+
+// Binder rules mixed with a regex on `.file.name`, which has no binder so
+// its result is the same for every element of `.file.hashes`.
+const MIXED_RULES: &str = r#"
+name: rare.name.known.md5
+matches:
+    $name: .file.name ~= '^file-[0-9]*7$'
+    $alg: .file.hashes[i].algorithm_id == 1
+    $val: .file.hashes[i].value == '44d88612fea8a8f36de82e1278abb02f'
+condition: $name and $alg and $val
+---
+name: any.name.known.sha256
+matches:
+    $name: .file.name ~= '^file-[0-9]+$'
+    $alg: .file.hashes[i].algorithm_id == 3
+    $val: .file.hashes[i].value == '275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f'
+condition: $name and $alg and $val
+---
+name: exe.or.known.sha1
+matches:
+    $name: .file.name ~= '\.exe$'
+    $val: .file.hashes[i].value == '3395856ce81f2b7382dee72602f798b642f14140'
+condition: $name or $val
+---
+name: known.md5.not.rare.name
+matches:
+    $name: .file.name ~= '^file-[0-9]*7$'
+    $alg: .file.hashes[i].algorithm_id == 1
+    $val: .file.hashes[i].value == '44d88612fea8a8f36de82e1278abb02f'
+condition: $alg and $val and not $name
+"#;
+
+fn file_events(n: usize) -> Vec<FileEvent> {
+    // (md5, sha1, sha256); the first one is the EICAR test file
+    let samples = [
+        (
+            "44d88612fea8a8f36de82e1278abb02f",
+            "3395856ce81f2b7382dee72602f798b642f14140",
+            "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+        ),
+        (
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            "098f6bcd4621d373cade4e832627b4f6",
+            "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        ),
+    ];
+    (0..n)
+        .map(|i| {
+            let (md5, sha1, sha256) = samples[i % samples.len()];
+            FileEvent {
+                file: File {
+                    name: format!("file-{i}"),
+                    hashes: vec![
+                        FileHash {
+                            algorithm_id: MD5,
+                            value: md5.into(),
+                        },
+                        FileHash {
+                            algorithm_id: SHA1,
+                            value: sha1.into(),
+                        },
+                        FileHash {
+                            algorithm_id: SHA256,
+                            value: sha256.into(),
+                        },
+                    ],
+                },
+            }
+        })
+        .collect()
+}
+
+fn bench_array_rules(c: &mut Criterion) {
+    let events = file_events(10_000);
+
+    let mut group = c.benchmark_group("scan-arrays");
+    group.throughput(Throughput::Elements(events.len() as u64));
+    for (name, rules) in [
+        ("scan-binder-rules", ARRAY_RULES),
+        ("scan-mixed-rules", MIXED_RULES),
+    ] {
+        let mut compiler = Compiler::new();
+        compiler.load_rules_from_str(rules).unwrap();
+        let mut engine = Engine::try_from(compiler).unwrap();
+
+        // guard against a rule set that silently stops matching
+        let detections = events
+            .iter()
+            .filter(|e| matches!(engine.scan(*e), Ok(sr) if sr.detection.get_include().is_some()))
+            .count();
+        assert!(detections > 0, "{name}");
+
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for e in events.iter() {
+                    black_box(engine.scan(e).unwrap());
+                }
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_rust_events,
     bench_engine_build,
     bench_scan_deps,
-    bench_dependency_rules
+    bench_dependency_rules,
+    bench_array_rules
 );
 criterion_main!(benches);
