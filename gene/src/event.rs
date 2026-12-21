@@ -160,7 +160,7 @@ impl<'f> FieldNameIterator<'f> {
         // past the end is not terminal, same as for an empty path
         self.segments
             .get(next..)
-            .is_some_and(|rest| rest.iter().all(|s| matches!(s, Segment::Binder(_))))
+            .is_some_and(|rest| rest.iter().all(Segment::is_binder))
     }
 }
 

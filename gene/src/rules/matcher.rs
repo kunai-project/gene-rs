@@ -302,10 +302,10 @@ impl FromStr for IndirectMatch {
         // easier to trim @ than walking through the parsed data
         let other_field = XPath::from_str(second.as_str().trim_start_matches('@'))?;
 
-        if binder_count(&field_path) > 0 {
+        if field_path.iter_segments().any(Segment::is_binder) {
             return Err(ParseError::new(INDIRECT_BINDER_ERROR, first.as_span()));
         }
-        if binder_count(&other_field) > 0 {
+        if other_field.iter_segments().any(Segment::is_binder) {
             return Err(ParseError::new(INDIRECT_BINDER_ERROR, second.as_span()));
         }
 
@@ -320,7 +320,7 @@ const INDIRECT_BINDER_ERROR: &str = "binders are not allowed in indirect matches
 
 fn binder_count(path: &XPath) -> usize {
     path.iter_segments()
-        .filter(|segment| matches!(segment, Segment::Binder(_)))
+        .filter(|segment| segment.is_binder())
         .count()
 }
 
@@ -331,9 +331,7 @@ where
     E: for<'e> Event<'e>,
 {
     let segments = path.segments();
-    let binder = segments
-        .iter()
-        .position(|segment| matches!(segment, Segment::Binder(_)));
+    let binder = segments.iter().position(Segment::is_binder);
     for end in 1..segments.len() {
         // the bound array reads as a vector when its binder is cut off
         if Some(end) == binder {
@@ -627,7 +625,8 @@ impl DirectMatch {
         let field = match &self.binder {
             None => event.get_from_path(&self.field_path),
             Some(bound) => {
-                // an empty array binds no element, so its operands cannot match (checked here, not per operand: it slowed rules without binders)
+                // an empty array binds no element, so its operands cannot match;
+                // checked here, not per operand: it slowed rules without binders
                 let is_empty_array = bindings
                     .iter()
                     .any(|binding| binding.name == bound.name && binding.length == 0);

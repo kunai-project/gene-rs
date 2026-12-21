@@ -24,6 +24,13 @@ pub enum Segment {
     Binder(char),
 }
 
+impl Segment {
+    #[inline]
+    pub(crate) fn is_binder(&self) -> bool {
+        matches!(self, Self::Binder(_))
+    }
+}
+
 /// Cross Path allowing to recursively retrieve a [FieldValue](crate::FieldValue)
 /// from a structure implementing [`FieldGetter`](crate::FieldGetter).
 ///
