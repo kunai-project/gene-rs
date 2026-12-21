@@ -191,6 +191,12 @@ impl XPath {
         self.segments.iter()
     }
 
+    pub(crate) fn binder_count(&self) -> usize {
+        self.iter_segments()
+            .filter(|segment| segment.is_binder())
+            .count()
+    }
+
     /// Returns a borrowed string representation of this path.
     ///
     /// This method provides efficient access to the original path string

@@ -318,12 +318,6 @@ impl FromStr for IndirectMatch {
 
 const INDIRECT_BINDER_ERROR: &str = "binders are not allowed in indirect matches";
 
-fn binder_count(path: &XPath) -> usize {
-    path.iter_segments()
-        .filter(|segment| segment.is_binder())
-        .count()
-}
-
 /// Returns the first array strictly above `path` in `event`, if any, with
 /// `bindings` selecting the element of the path's binder.
 fn unbound_parent_array<E>(event: &E, path: &XPath, bindings: &[Binding]) -> Option<String>
@@ -430,6 +424,25 @@ impl Op {
 pub(crate) struct BoundArray {
     pub(crate) name: char,
     pub(crate) array: XPath,
+}
+
+impl BoundArray {
+    /// Returns the binder of `path` and the path of the array it follows.
+    fn from_path(path: &XPath) -> Result<Option<Self>, PathError> {
+        let Some(name) = path.iter_segments().find_map(|segment| match segment {
+            Segment::Binder(name) => Some(*name),
+            Segment::Name(_) => None,
+        }) else {
+            return Ok(None);
+        };
+        let text = path.to_string_lossy();
+        // the grammar only allows `[` in binders
+        let Some((array, _)) = text.split_once('[') else {
+            return Ok(None);
+        };
+        let array = XPath::parse(array)?;
+        Ok(Some(Self { name, array }))
+    }
 }
 
 /// DirectMatch represensts the needed information to perform a matching
@@ -553,7 +566,7 @@ impl FromStr for DirectMatch {
                 Rule::field_path => {
                     let path = XPath::parse(pair.as_str())?;
                     // nested binders are not supported yet
-                    if binder_count(&path) > 1 {
+                    if path.binder_count() > 1 {
                         return Err(ParseError::new(
                             "a path accepts only one binder",
                             pair.as_span(),
@@ -573,7 +586,7 @@ impl FromStr for DirectMatch {
         // parser guarantees those values are available
         let field_path = field_path.unwrap();
         let m = DirectMatch {
-            binder: find_binder(&field_path)?,
+            binder: BoundArray::from_path(&field_path)?,
             field_path,
             op: op.unwrap(),
             value: value.unwrap(),
@@ -591,23 +604,6 @@ macro_rules! cmp_values {
             Err(())
         }
     };
-}
-
-/// Returns the binder of `path` and the path of the array it follows.
-fn find_binder(path: &XPath) -> Result<Option<BoundArray>, PathError> {
-    let Some(name) = path.iter_segments().find_map(|segment| match segment {
-        Segment::Binder(name) => Some(*name),
-        Segment::Name(_) => None,
-    }) else {
-        return Ok(None);
-    };
-    let text = path.to_string_lossy();
-    // the grammar only allows `[` in binders
-    let Some((array, _)) = text.split_once('[') else {
-        return Ok(None);
-    };
-    let array = XPath::parse(array)?;
-    Ok(Some(BoundArray { name, array }))
 }
 
 impl DirectMatch {
