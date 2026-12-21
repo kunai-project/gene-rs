@@ -36,7 +36,7 @@ impl MatchParser {
                     segments.push(Segment::Name(pair.as_str().into()))
                 }
                 // the grammar guarantees exactly one ASCII letter
-                Rule::binder_name => segments.push(Segment::Binder(pair.as_str().as_bytes()[0])),
+                Rule::binder_name => segments.extend(pair.as_str().chars().map(Segment::Binder)),
                 _ => {}
             }
         }
@@ -343,7 +343,7 @@ where
         if matches!(event.get_from_iter(parent), Some(FieldValue::Vector(_))) {
             let names = segments[..end].iter().map(|segment| match segment {
                 Segment::Name(name) => format!(".{name}"),
-                Segment::Binder(letter) => format!("[{}]", *letter as char),
+                Segment::Binder(letter) => format!("[{letter}]"),
             });
             return Some(names.collect());
         }
@@ -430,7 +430,7 @@ impl Op {
 /// A binder and the path of the array it follows, e.g. `i` and `.file.hashes`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BoundArray {
-    pub(crate) name: u8,
+    pub(crate) name: char,
     pub(crate) array: XPath,
 }
 
@@ -1492,7 +1492,7 @@ mod test {
             &[
                 Segment::Name("file".into()),
                 Segment::Name("hashes".into()),
-                Segment::Binder(b'i'),
+                Segment::Binder('i'),
                 Segment::Name("value".into()),
             ]
         );
@@ -1532,7 +1532,7 @@ mod test {
         assert_eq!(
             dm.binder(),
             Some(&BoundArray {
-                name: b'i',
+                name: 'i',
                 array: XPath::parse(".file.hashes").unwrap(),
             })
         );

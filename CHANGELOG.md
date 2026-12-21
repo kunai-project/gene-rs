@@ -22,11 +22,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   binder (`.file.hashes.value`, or `.procs.hashes[i]` with `.procs` an
   array).
 - `Segment` (`Name` or `Binder`), exported from the crate root.
+- `FieldGetter` for any `Vec<T>` whose items implement `FieldGetter` (vectors
+  of structs, `Vec<IpAddr>`, `Vec<usize>`, `Vec<Option<T>>`, …), instead of a
+  fixed list of item types.
+- `FieldNameIterator` implements `Debug`, `Clone` and `Copy`.
 
 ### Changed
 
 - **Breaking:** `XPath::segments` and `XPath::iter_segments` return
   `Segment`s instead of `String`s.
+- **Breaking:** `FieldNameIterator` is built from `&[Segment]` instead of
+  `&[String]` (`From<&[String]>` is removed).
+- **Breaking:** `XPath::parse` (and `FromStr`) reject trailing input: `.a.b!`
+  used to parse as `.a.b`, it is now an error.
+- **Breaking:** `CompileError` and `matcher::Error` have new variants
+  (`BinderConflict`, `UnboundArray`); an exhaustive `match` on them needs new
+  arms.
 - **Breaking:** array items are matched through binders only. On an array
   field, operators used to be tried on each element (`.ips ~= 'x'` matched if
   one element matched); now only `is some`, `is none` and `== none` apply to

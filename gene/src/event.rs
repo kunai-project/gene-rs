@@ -34,24 +34,24 @@ use crate::{FieldValue, Segment, XPath};
 /// assert_eq!(iter.next_field_name(), Some("field"));
 /// assert_eq!(iter.next_field_name(), None);
 /// ```
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct FieldNameIterator<'f> {
     i: Option<usize>,
     segments: &'f [Segment],
     bindings: &'f [Binding],
 }
 
-/// A binder name (`b'i'` for `[i]`) and the index of the array element it is bound to.
+/// A binder name (`'i'` for `[i]`) and the index of the array element it is bound to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
-    pub(crate) name: u8,
+    pub(crate) name: char,
     pub(crate) index: usize,
     /// Length of the bound array, only used by rules to visit every element.
     pub(crate) length: usize,
 }
 
 impl Binding {
-    pub(crate) fn new(name: u8, index: usize, length: usize) -> Self {
+    pub(crate) fn new(name: char, index: usize, length: usize) -> Self {
         Self {
             name,
             index,
@@ -733,7 +733,7 @@ mod test {
                 },
             ],
         };
-        let bindings = [Binding::new(b'j', 0, 2), Binding::new(b'i', 1, 2)];
+        let bindings = [Binding::new('j', 0, 2), Binding::new('i', 1, 2)];
 
         assert_eq!(
             get_bound(&file, &path!(".hashes[i].value"), &bindings),
@@ -761,7 +761,7 @@ mod test {
             get_bound(
                 &file,
                 &path!(".hashes[i].value"),
-                &[Binding::new(b'i', 0, 0)]
+                &[Binding::new('i', 0, 0)]
             ),
             None
         );
@@ -779,7 +779,7 @@ mod test {
         };
 
         assert_eq!(
-            get_bound(&user, &path!(".groups[i]"), &[Binding::new(b'i', 0, 2)]),
+            get_bound(&user, &path!(".groups[i]"), &[Binding::new('i', 0, 2)]),
             Some(FieldValue::Vector(vec!["read".into(), "write".into()]))
         );
     }

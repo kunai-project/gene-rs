@@ -215,7 +215,7 @@ fn binder_arrays(pairs: &[(String, Match)]) -> Result<Vec<BoundArray>, CompileEr
             // because `.file.hashes` and `."file".hashes` are the same array
             Some((known, first)) if known.array.segments() != bound.array.segments() => {
                 return Err(CompileError::BinderConflict {
-                    binder: bound.name.into(),
+                    binder: bound.name,
                     first: first.to_string(),
                     second: name.clone(),
                 });

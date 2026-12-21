@@ -14,14 +14,14 @@ pub enum PathError {
 /// A segment of an [`XPath`].
 ///
 /// `.file.hashes[i].value` is made of `Name("file")`, `Name("hashes")`,
-/// `Binder(b'i')` and `Name("value")`.
+/// `Binder('i')` and `Name("value")`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
     /// A field name.
     Name(String),
     /// A binder (`[x]`) naming one element of the array it follows.
     /// Holds the binder's lowercase ASCII letter.
-    Binder(u8),
+    Binder(char),
 }
 
 /// Cross Path allowing to recursively retrieve a [FieldValue](crate::FieldValue)
@@ -142,7 +142,7 @@ impl XPath {
     ///
     /// Path segments are the individual components extracted from the path string.
     /// For a path like `.a.b[i].c`, the segments will be
-    /// `[Name("a"), Name("b"), Binder(b'i'), Name("c")]`.
+    /// `[Name("a"), Name("b"), Binder('i'), Name("c")]`.
     /// The dot (`.`) character is used as the segment separator.
     ///
     /// # Examples
@@ -244,10 +244,10 @@ mod test {
             &[
                 name("file"),
                 name("hashes"),
-                Segment::Binder(b'i'),
+                Segment::Binder('i'),
                 name("value"),
                 name("with space"),
-                Segment::Binder(b'j'),
+                Segment::Binder('j'),
             ]
         );
     }
