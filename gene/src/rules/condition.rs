@@ -175,7 +175,7 @@ impl Operands {
     where
         E: for<'e> Event<'e>,
     {
-        let mut bindings = Vec::with_capacity(self.binders.len());
+        let mut bindings = Vec::new();
         for bound in &self.binders {
             match event.get_from_path(&bound.array) {
                 Some(FieldValue::Vector(elements)) => {
@@ -409,8 +409,8 @@ impl Condition {
 
     /// Evaluates the condition on `event`. With binders, the condition matches
     /// if it is true for some assignment of array elements to binders.
-    // the binder loop lives in its own function so this one stays small
-    // enough to be inlined for rules without binders
+    // the binder loop lives in its own function to keep this one small enough to be inlined
+    #[inline]
     pub(crate) fn compute_for_event<E>(
         &self,
         event: &E,
