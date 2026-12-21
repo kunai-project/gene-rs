@@ -1071,7 +1071,7 @@ condition: $a and $b
 "#,
         );
 
-        // projection would match: one element has algorithm 2, another has value 'x'
+        // matching across elements would: one element has algorithm 2, another has value 'x'
         let event = file_event(&[(1, "x"), (2, "y")]);
         assert_eq!(cr.match_event(&event, None), Ok(false));
 
@@ -1493,6 +1493,76 @@ condition: $a
                 ))),
                 "{event:?}"
             );
+        }
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct Privilege {
+        name: String,
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct Group {
+        name: String,
+        privileges: Vec<Privilege>,
+    }
+
+    def_event!(
+        pub struct GroupsEvent {
+            groups: Vec<Group>,
+        }
+    );
+
+    fn groups_event(privileges: &[&str]) -> GroupsEvent {
+        let privileges = privileges
+            .iter()
+            .map(|name| Privilege {
+                name: name.to_string(),
+            })
+            .collect();
+        GroupsEvent {
+            groups: vec![Group {
+                name: "admins".into(),
+                privileges,
+            }],
+        }
+    }
+
+    fn assert_unbound_array(m: &str, events: &[&GroupsEvent], array: &str) {
+        let cr = compile_rule(&format!(
+            r#"
+name: test
+matches:
+    $a: {m}
+condition: $a
+"#
+        ));
+        for event in events {
+            assert_eq!(
+                cr.match_event(*event, None).map_err(|e| e.kind),
+                Err(ErrorKind::Eval(matcher::Error::UnboundArray(array.into()))),
+                "{m} on {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unbound_array_after_binder() {
+        // the rule is wrong whatever the unbound array holds
+        let events = [&groups_event(&["x"]), &groups_event(&[])];
+        for m in [
+            ".groups[i].privileges.name is some",
+            ".groups[i].privileges.name == 'x'",
+        ] {
+            assert_unbound_array(m, &events, ".groups[i].privileges");
+        }
+    }
+
+    #[test]
+    fn test_binder_on_field_projected_through_unbound_array() {
+        let events = [&groups_event(&[]), &GroupsEvent { groups: vec![] }];
+        for m in [".groups.name[i] is some", ".groups.name[i] == 'admins'"] {
+            assert_unbound_array(m, &events, ".groups");
         }
     }
 

@@ -324,23 +324,22 @@ fn binder_count(path: &XPath) -> usize {
         .count()
 }
 
-/// Returns the first array strictly above `path` in `event`, if any.
-// cold: only reached after a failed lookup, keeps it out of the inlined hot path
-#[cold]
-pub(crate) fn unbound_parent_array<E>(event: &E, path: &XPath) -> Option<String>
+/// Returns the first array strictly above `path` in `event`, if any, with
+/// `bindings` selecting the element of the path's binder.
+fn unbound_parent_array<E>(event: &E, path: &XPath, bindings: &[Binding]) -> Option<String>
 where
     E: for<'e> Event<'e>,
 {
     let segments = path.segments();
-    // a bound parent would read as an unbound projection here, nested binders need a different check
-    debug_assert!(
-        !segments
-            .iter()
-            .any(|segment| matches!(segment, Segment::Binder(_))),
-        "path must not contain binders"
-    );
+    let binder = segments
+        .iter()
+        .position(|segment| matches!(segment, Segment::Binder(_)));
     for end in 1..segments.len() {
-        let parent = FieldNameIterator::from(&segments[..end]);
+        // the bound array reads as a vector when its binder is cut off
+        if Some(end) == binder {
+            continue;
+        }
+        let parent = FieldNameIterator::with_bindings(&segments[..end], bindings);
         if matches!(event.get_from_iter(parent), Some(FieldValue::Vector(_))) {
             let names = segments[..end].iter().map(|segment| match segment {
                 Segment::Name(name) => format!(".{name}"),
@@ -352,24 +351,16 @@ where
     None
 }
 
-/// Fails if `path`, which has no binder, goes through an array in `event`.
-/// `field` is the value found at `path`.
-// borrows `field`: moving the value into a `Result` costs a slow copy per lookup
-fn check_no_unbound_array<E>(
-    event: &E,
-    path: &XPath,
-    field: Option<&FieldValue>,
-) -> Result<(), Error>
+/// Error for `path` finding nothing in `event` with `bindings`.
+// the `Vec` getter finds nothing past an array without a binder, hence `UnboundArray`
+#[cold]
+pub(crate) fn missing_field_error<E>(event: &E, path: &XPath, bindings: &[Binding]) -> Error
 where
     E: for<'e> Event<'e>,
 {
-    // a path through an unbound array always yields a projected vector or nothing
-    if !matches!(field, None | Some(FieldValue::Vector(_))) {
-        return Ok(());
-    }
-    match unbound_parent_array(event, path) {
-        Some(array) => Err(Error::UnboundArray(array)),
-        None => Ok(()),
+    match unbound_parent_array(event, path, bindings) {
+        Some(array) => Error::UnboundArray(array),
+        None => Error::FieldNotFound(path.to_string_lossy().into()),
     }
 }
 
@@ -378,20 +369,12 @@ impl IndirectMatch {
     where
         E: for<'e> Event<'e>,
     {
-        let src = event.get_from_path(&self.field_path);
-        check_no_unbound_array(event, &self.field_path, src.as_ref())?;
-        let Some(src) = src else {
-            return Err(Error::FieldNotFound(
-                self.field_path.to_string_lossy().into(),
-            ));
+        let Some(src) = event.get_from_path(&self.field_path) else {
+            return Err(missing_field_error(event, &self.field_path, &[]));
         };
 
-        let tgt = event.get_from_path(&self.other_field);
-        check_no_unbound_array(event, &self.other_field, tgt.as_ref())?;
-        let Some(tgt) = tgt else {
-            return Err(Error::FieldNotFound(
-                self.other_field.to_string_lossy().into(),
-            ));
+        let Some(tgt) = event.get_from_path(&self.other_field) else {
+            return Err(missing_field_error(event, &self.other_field, &[]));
         };
 
         Ok(src == tgt)
@@ -657,13 +640,8 @@ impl DirectMatch {
                 ))
             }
         };
-        if self.binder.is_none() {
-            check_no_unbound_array(event, &self.field_path, field.as_ref())?;
-        }
         let Some(fvalue) = field else {
-            return Err(Error::FieldNotFound(
-                self.field_path.to_string_lossy().into(),
-            ));
+            return Err(missing_field_error(event, &self.field_path, bindings));
         };
 
         self.match_value(&fvalue)

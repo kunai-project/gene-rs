@@ -34,7 +34,7 @@ use crate::{FieldValue, Segment, XPath};
 /// assert_eq!(iter.next_field_name(), Some("field"));
 /// assert_eq!(iter.next_field_name(), None);
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct FieldNameIterator<'f> {
     i: Option<usize>,
     segments: &'f [Segment],
@@ -402,17 +402,16 @@ where
             return self.get(index)?.get_from_iter(i);
         }
 
-        let values: Vec<FieldValue<'f>> = self
-            .iter()
-            .filter_map(|element| element.get_from_iter(i.clone()))
-            .collect();
-
-        // an empty Vec exists, but a path going through it found nothing
-        if values.is_empty() && !i.is_terminal() {
+        // going through an array needs a binder to pick an element
+        if !i.is_terminal() {
             return None;
         }
 
-        Some(FieldValue::Vector(values))
+        Some(FieldValue::Vector(
+            self.iter()
+                .filter_map(|element| element.get_from_iter(i))
+                .collect(),
+        ))
     }
 }
 
@@ -598,7 +597,7 @@ mod test {
     }
 
     #[test]
-    fn test_vec_of_structs_projects_path_on_each_element() {
+    fn test_path_through_vec_needs_binder() {
         let file = File {
             hashes: vec![
                 Hash {
@@ -612,32 +611,14 @@ mod test {
             ],
         };
 
-        assert_eq!(
-            file.get_from_path(&path!(".hashes.value")),
-            Some(FieldValue::Vector(vec!["d41d".into(), "e3b0".into()]))
-        );
-        assert_eq!(
-            file.get_from_path(&path!(".hashes.algorithm_id")),
-            Some(FieldValue::Vector(vec![1u8.into(), 3u8.into()]))
-        );
         assert!(file.get_from_path(&path!(".hashes")).unwrap().is_vector());
-        assert_eq!(file.get_from_path(&path!(".hashes.unknown")), None);
+        assert_eq!(file.get_from_path(&path!(".hashes.value")), None);
+        // a binder without a binding picks no element
+        assert_eq!(file.get_from_path(&path!(".hashes[i].value")), None);
     }
 
     #[test]
-    fn test_vec_projection_keeps_elements_having_the_field() {
-        let present = HashMap::from([("value".to_string(), "d41d".to_string())]);
-        let missing = HashMap::from([("other".to_string(), "x".to_string())]);
-        let elements = vec![present, missing];
-
-        assert_eq!(
-            elements.get_from_path(&path!(".value")),
-            Some(FieldValue::Vector(vec!["d41d".into()]))
-        );
-    }
-
-    #[test]
-    fn test_vec_projection_on_empty_vec() {
+    fn test_empty_vec() {
         let file = File { hashes: vec![] };
 
         assert_eq!(
@@ -645,38 +626,6 @@ mod test {
             Some(FieldValue::Vector(vec![]))
         );
         assert_eq!(file.get_from_path(&path!(".hashes.value")), None);
-    }
-
-    #[test]
-    fn test_vec_projection_through_nested_vecs() {
-        #[derive(FieldGetter)]
-        struct Group {
-            privileges: Vec<String>,
-        }
-
-        #[derive(FieldGetter)]
-        struct User {
-            groups: Vec<Group>,
-        }
-
-        let user = User {
-            groups: vec![
-                Group {
-                    privileges: vec!["read".into(), "write".into()],
-                },
-                Group {
-                    privileges: vec!["admin".into()],
-                },
-            ],
-        };
-
-        assert_eq!(
-            user.get_from_path(&path!(".groups.privileges")),
-            Some(FieldValue::Vector(vec![
-                FieldValue::Vector(vec!["read".into(), "write".into()]),
-                FieldValue::Vector(vec!["admin".into()]),
-            ]))
-        );
     }
 
     #[test]
@@ -762,42 +711,6 @@ mod test {
         assert!(!iter.is_terminal());
     }
 
-    #[test]
-    fn test_unbound_binder_behaves_like_projection() {
-        #[derive(FieldGetter)]
-        struct Hash {
-            algorithm: String,
-            value: String,
-        }
-
-        #[derive(FieldGetter)]
-        struct File {
-            hashes: Vec<Hash>,
-        }
-
-        let file = File {
-            hashes: vec![
-                Hash {
-                    algorithm: "md5".into(),
-                    value: "aaa".into(),
-                },
-                Hash {
-                    algorithm: "sha1".into(),
-                    value: "bbb".into(),
-                },
-            ],
-        };
-
-        assert_eq!(
-            file.get_from_path(&path!(".hashes[i].value")),
-            file.get_from_path(&path!(".hashes.value"))
-        );
-        assert_eq!(
-            file.get_from_path(&path!(".hashes[i].algorithm")),
-            Some(FieldValue::Vector(vec!["md5".into(), "sha1".into()]))
-        );
-    }
-
     fn get_bound<'f>(
         value: &'f impl FieldGetter<'f>,
         path: &XPath,
@@ -832,7 +745,7 @@ mod test {
         );
         assert_eq!(
             get_bound(&file, &path!(".hashes[k].value"), &bindings),
-            file.get_from_path(&path!(".hashes.value"))
+            None
         );
         assert_eq!(
             get_bound(&file, &path!(".hashes[i].unknown"), &bindings),

@@ -179,16 +179,6 @@ impl Operands {
         for bound in &self.binders {
             match event.get_from_path(&bound.array) {
                 Some(FieldValue::Vector(elements)) => {
-                    // a vector of vectors is either a real Vec<Vec<T>> or an
-                    // array projected through an unbound outer array
-                    let has_vector = elements
-                        .iter()
-                        .any(|element| matches!(element, FieldValue::Vector(_)));
-                    if has_vector {
-                        if let Some(array) = matcher::unbound_parent_array(event, &bound.array) {
-                            return Err(matcher::Error::UnboundArray(array));
-                        }
-                    }
                     bindings.push(Binding::new(bound.name, 0, elements.len()))
                 }
                 // like a plain path, a path below a `None` option does not match
@@ -200,14 +190,7 @@ impl Operands {
                         got: other.type_str(),
                     })
                 }
-                None => {
-                    if let Some(array) = matcher::unbound_parent_array(event, &bound.array) {
-                        return Err(matcher::Error::UnboundArray(array));
-                    }
-                    return Err(matcher::Error::FieldNotFound(
-                        bound.array.to_string_lossy().into(),
-                    ));
-                }
+                None => return Err(matcher::missing_field_error(event, &bound.array, &[])),
             }
         }
         Ok(bindings)
@@ -453,7 +436,7 @@ impl Condition {
             match result {
                 Ok(true) => return Ok(true),
                 Ok(false) => has_evaluated = true,
-                // like projection, elements lacking a field are skipped
+                // elements lacking the bound field are skipped
                 Err(e) if self.operands.is_missing_bound_field(&e) => missing_field = Some(e.error),
                 Err(e) => return Err(e.error),
             }
