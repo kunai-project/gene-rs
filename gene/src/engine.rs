@@ -1397,6 +1397,27 @@ condition: $cmd && !$dep
     }
 
     #[test]
+    fn test_binder_conflict_rejected_by_engine() {
+        let conflict = r#"
+name: rule
+matches:
+    $a: .file.hashes[i].value == 'x'
+    $b: .procs[i].name == 'y'
+condition: $a and $b
+"#;
+        // rules are compiled when the engine is built
+        let mut c = Compiler::new();
+        c.load_rules_from_str(conflict).unwrap();
+        assert!(matches!(
+            Engine::try_from(c),
+            Err(compiler::Error::Rule(rules::Error {
+                kind: rules::ErrorKind::Compile(rules::CompileError::BinderConflict { .. }),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn test_unknown_dependency() {
         let missing = r#"
 name: rule

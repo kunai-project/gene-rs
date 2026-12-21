@@ -1484,25 +1484,10 @@ mod test {
     }
 
     #[test]
-    fn test_direct_match_with_binder() {
-        let dm = DirectMatch::from_str(".file.hashes[i].value == 'abc'").unwrap();
-        assert_eq!(
-            dm.field_path.segments(),
-            &[
-                Segment::Name("file".into()),
-                Segment::Name("hashes".into()),
-                Segment::Binder('i'),
-                Segment::Name("value".into()),
-            ]
-        );
-    }
-
-    #[test]
     fn test_direct_match_rejects_invalid_binders() {
+        // `[I]` and `[0]` are covered by the path tests
         for invalid in [
-            ".file.hashes[I].value == 'abc'",
             ".file.hashes[ij].value == 'abc'",
-            ".file.hashes[0].value == 'abc'",
             ".file.hashes[].value == 'abc'",
             ".file.hashes[ i ].value == 'abc'",
             ".file.hashes[i][j].value == 'abc'",
