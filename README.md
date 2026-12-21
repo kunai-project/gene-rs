@@ -164,6 +164,9 @@ condition: $sha256 and $known
 
 - Different letters may designate the same element: `[i]` and `[j]` on the
   same array try every pair of elements.
+- Each binder multiplies the work by the size of its array: with two
+  binders on arrays of 100 elements, the condition may run 10 000 times
+  per event. Array sizes come from the events, so keep binders few.
 - A binder applies to one array only: the same letter on two different
   arrays is a `BinderConflict` error.
 - A path takes at most one binder (`.a[i].b[j]` is rejected), and binders
