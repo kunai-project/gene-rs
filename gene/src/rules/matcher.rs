@@ -592,7 +592,7 @@ impl FromStr for DirectMatch {
         // parser guarantees those values are available
         let field_path = field_path.unwrap();
         let m = DirectMatch {
-            binder: find_binder(&field_path),
+            binder: find_binder(&field_path)?,
             field_path,
             op: op.unwrap(),
             value: value.unwrap(),
@@ -613,16 +613,20 @@ macro_rules! cmp_values {
 }
 
 /// Returns the binder of `path` and the path of the array it follows.
-fn find_binder(path: &XPath) -> Option<BoundArray> {
-    let name = path.iter_segments().find_map(|segment| match segment {
+fn find_binder(path: &XPath) -> Result<Option<BoundArray>, PathError> {
+    let Some(name) = path.iter_segments().find_map(|segment| match segment {
         Segment::Binder(name) => Some(*name),
         Segment::Name(_) => None,
-    })?;
+    }) else {
+        return Ok(None);
+    };
     let text = path.to_string_lossy();
     // the grammar only allows `[` in binders
-    let (array, _) = text.split_once('[')?;
-    let array = XPath::parse(array).expect("the path before a binder is a valid path");
-    Some(BoundArray { name, array })
+    let Some((array, _)) = text.split_once('[') else {
+        return Ok(None);
+    };
+    let array = XPath::parse(array)?;
+    Ok(Some(BoundArray { name, array }))
 }
 
 impl DirectMatch {
