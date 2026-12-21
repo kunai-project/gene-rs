@@ -1,7 +1,8 @@
-use super::matcher::{self, Match};
+use super::matcher::{self, BoundArray, Match};
 use super::CompileError;
 use crate::engine::ScanContext;
-use crate::Event;
+use crate::event::Binding;
+use crate::{Event, FieldValue};
 use pest::{iterators::Pairs, pratt_parser::PrattParser, Parser};
 use std::{collections::HashMap, str::FromStr};
 use thiserror::Error;
@@ -68,11 +69,20 @@ pub enum ParseError {
     Parser(#[from] Box<pest::error::Error<Rule>>),
 }
 
+/// Error raised while evaluating the operand at index `operand`.
+#[derive(Debug)]
+struct OperandError {
+    operand: usize,
+    error: matcher::Error,
+}
+
 /// Named match operands of a rule, in evaluation order.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Operands {
     names: Vec<String>,
     matches: Vec<Match>,
+    /// Binders used by the operands, with the array each one follows.
+    binders: Vec<BoundArray>,
 }
 
 impl Operands {
@@ -89,8 +99,13 @@ impl Operands {
         // cheapest first so that `of` conditions short-circuit early,
         // name as tie-breaker keeps evaluation order deterministic
         pairs.sort_unstable_by(|a, b| (a.1.cost(), &a.0).cmp(&(b.1.cost(), &b.0)));
+        let binders = binder_arrays(&pairs)?;
         let (names, matches) = pairs.into_iter().unzip();
-        Ok(Self { names, matches })
+        Ok(Self {
+            names,
+            matches,
+            binders,
+        })
     }
 
     #[inline]
@@ -110,15 +125,16 @@ impl Operands {
         idx: &[usize],
         event: &E,
         mut ctx: Option<&mut ScanContext<'_, E>>,
+        bindings: &[Binding],
         expected: bool,
         limit: usize,
-    ) -> Result<usize, matcher::Error>
+    ) -> Result<usize, OperandError>
     where
         E: for<'e> Event<'e>,
     {
         let mut c = 0;
         for &i in idx {
-            if self.matches[i].match_event(event, ctx.as_deref_mut())? == expected {
+            if self.match_operand(i, event, ctx.as_deref_mut(), bindings)? == expected {
                 c += 1;
                 if c >= limit {
                     break;
@@ -127,6 +143,109 @@ impl Operands {
         }
         Ok(c)
     }
+
+    /// Evaluates the operand at index `i`, tagging an error with that index.
+    #[inline]
+    fn match_operand<E>(
+        &self,
+        i: usize,
+        event: &E,
+        ctx: Option<&mut ScanContext<'_, E>>,
+        bindings: &[Binding],
+    ) -> Result<bool, OperandError>
+    where
+        E: for<'e> Event<'e>,
+    {
+        self.matches[i]
+            .match_event(event, ctx, bindings)
+            .map_err(|error| OperandError { operand: i, error })
+    }
+
+    /// Whether `e` is a field missing after a binder, so the element is skipped.
+    fn is_missing_bound_field(&self, e: &OperandError) -> bool {
+        let is_bound = matches!(
+            &self.matches[e.operand],
+            Match::Direct(direct) if direct.binder().is_some()
+        );
+        is_bound && matches!(e.error, matcher::Error::FieldNotFound(_))
+    }
+
+    /// Returns each binder bound to the first element of its array in `event`.
+    fn first_bindings<E>(&self, event: &E) -> Result<Bindings, matcher::Error>
+    where
+        E: for<'e> Event<'e>,
+    {
+        let mut bindings = Vec::new();
+        for bound in &self.binders {
+            match event.get_from_path(&bound.array) {
+                Some(FieldValue::Vector(elements)) => {
+                    bindings.push(Binding::new(bound.name, 0, elements.len()))
+                }
+                // like a plain path, a path below a `None` option does not match
+                Some(FieldValue::None) => bindings.push(Binding::new(bound.name, 0, 0)),
+                Some(other) => {
+                    return Err(matcher::Error::IncompatibleTypes {
+                        path: bound.array.to_string_lossy().into(),
+                        expect: "vector",
+                        got: other.type_str(),
+                    })
+                }
+                None => return Err(matcher::missing_field_error(event, &bound.array, &[])),
+            }
+        }
+        Ok(Bindings(bindings))
+    }
+}
+
+/// The array element each binder is bound to.
+struct Bindings(Vec<Binding>);
+
+impl Bindings {
+    fn as_slice(&self) -> &[Binding] {
+        &self.0
+    }
+
+    /// Moves to the next combination of element indexes, like an odometer.
+    /// Returns `false` once every combination was visited.
+    fn next_assignment(&mut self) -> bool {
+        for binding in self.0.iter_mut() {
+            binding.index += 1;
+            if binding.index < binding.length {
+                return true;
+            }
+            binding.index = 0;
+        }
+        false
+    }
+}
+
+/// Returns each binder with the array it follows, ensuring every operand
+/// using a binder follows the same array.
+fn binder_arrays(pairs: &[(String, Match)]) -> Result<Vec<BoundArray>, CompileError> {
+    // (bound array, first operand using its binder)
+    let mut arrays: Vec<(BoundArray, &str)> = Vec::new();
+    for (name, m) in pairs {
+        let Match::Direct(direct) = m else {
+            continue;
+        };
+        let Some(bound) = direct.binder() else {
+            continue;
+        };
+        match arrays.iter().find(|(known, _)| known.name == bound.name) {
+            None => arrays.push((bound.clone(), name)),
+            // a binder must not be reused on a different array; segments are compared
+            // because `.file.hashes` and `."file".hashes` are the same array
+            Some((known, first)) if known.array.segments() != bound.array.segments() => {
+                return Err(CompileError::BinderConflict {
+                    binder: bound.name,
+                    first: first.to_string(),
+                    second: name.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(arrays.into_iter().map(|(bound, _)| bound).collect())
 }
 
 impl Expr {
@@ -149,23 +268,32 @@ impl Expr {
         event: &E,
         operands: &Operands,
         mut ctx: Option<&mut ScanContext<'_, E>>,
-    ) -> Result<bool, matcher::Error>
+        bindings: &[Binding],
+    ) -> Result<bool, OperandError>
     where
         E: for<'e> Event<'e>,
     {
         match self {
-            Expr::AllOf(idx) => Ok(operands.count(idx, event, ctx, false, 1)? == 0),
-            Expr::AnyOf(idx) => Ok(operands.count(idx, event, ctx, true, 1)? == 1),
-            Expr::NoneOf(idx) => Ok(operands.count(idx, event, ctx, true, 1)? == 0),
-            Expr::NOf(n, idx) => Ok(operands.count(idx, event, ctx, true, *n)? >= *n),
-            Expr::Variable(i) => operands.matches[*i].match_event(event, ctx),
+            Expr::AllOf(idx) => Ok(operands.count(idx, event, ctx, bindings, false, 1)? == 0),
+            Expr::AnyOf(idx) => Ok(operands.count(idx, event, ctx, bindings, true, 1)? == 1),
+            Expr::NoneOf(idx) => Ok(operands.count(idx, event, ctx, bindings, true, 1)? == 0),
+            Expr::NOf(n, idx) => Ok(operands.count(idx, event, ctx, bindings, true, *n)? >= *n),
+            Expr::Variable(i) => operands.match_operand(*i, event, ctx, bindings),
             Expr::BinOp { lhs, op, rhs } => match op {
-                Op::And => Ok(lhs.compute_for_event(event, operands, ctx.as_deref_mut())?
-                    && rhs.compute_for_event(event, operands, ctx)?),
-                Op::Or => Ok(lhs.compute_for_event(event, operands, ctx.as_deref_mut())?
-                    || rhs.compute_for_event(event, operands, ctx)?),
+                Op::And => {
+                    Ok(
+                        lhs.compute_for_event(event, operands, ctx.as_deref_mut(), bindings)?
+                            && rhs.compute_for_event(event, operands, ctx, bindings)?,
+                    )
+                }
+                Op::Or => {
+                    Ok(
+                        lhs.compute_for_event(event, operands, ctx.as_deref_mut(), bindings)?
+                            || rhs.compute_for_event(event, operands, ctx, bindings)?,
+                    )
+                }
             },
-            Expr::Negate(expr) => Ok(!expr.compute_for_event(event, operands, ctx)?),
+            Expr::Negate(expr) => Ok(!expr.compute_for_event(event, operands, ctx, bindings)?),
             Expr::None => Ok(true),
         }
     }
@@ -273,6 +401,10 @@ impl Condition {
         &mut self.operands
     }
 
+    /// Evaluates the condition on `event`. With binders, the condition matches
+    /// if it is true for some assignment of array elements to binders.
+    // the binder loop lives in its own function to keep this one small enough to be inlined
+    #[inline]
     pub(crate) fn compute_for_event<E>(
         &self,
         event: &E,
@@ -281,7 +413,54 @@ impl Condition {
     where
         E: for<'e> Event<'e>,
     {
-        self.expr.compute_for_event(event, &self.operands, ctx)
+        if self.operands.binders.is_empty() {
+            return self
+                .expr
+                .compute_for_event(event, &self.operands, ctx, &[])
+                .map_err(|e| e.error);
+        }
+
+        self.compute_for_each_assignment(event, ctx)
+    }
+
+    /// Evaluates the condition for each assignment of array elements to
+    /// binders, until one makes it true.
+    // never inlined: merged back into compute_for_event, it would prevent that one from inlining
+    #[inline(never)]
+    fn compute_for_each_assignment<E>(
+        &self,
+        event: &E,
+        mut ctx: Option<&mut ScanContext<'_, E>>,
+    ) -> Result<bool, matcher::Error>
+    where
+        E: for<'e> Event<'e>,
+    {
+        let mut bindings = self.operands.first_bindings(event)?;
+        let mut has_evaluated = false;
+        let mut missing_field = None;
+        loop {
+            let result = self.expr.compute_for_event(
+                event,
+                &self.operands,
+                ctx.as_deref_mut(),
+                bindings.as_slice(),
+            );
+            match result {
+                Ok(true) => return Ok(true),
+                Ok(false) => has_evaluated = true,
+                // elements lacking the bound field are skipped
+                Err(e) if self.operands.is_missing_bound_field(&e) => missing_field = Some(e.error),
+                Err(e) => return Err(e.error),
+            }
+            if !bindings.next_assignment() {
+                break;
+            }
+        }
+
+        match missing_field {
+            Some(error) if !has_evaluated => Err(error),
+            _ => Ok(false),
+        }
     }
 }
 

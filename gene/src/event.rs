@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashMap, net::IpAddr, rc::Rc, sync::Arc};
 
-use crate::{FieldValue, XPath};
+use crate::{FieldValue, Segment, XPath};
 
 /// An iterator over field names in an [`XPath`]-like path.
 ///
@@ -9,42 +9,60 @@ use crate::{FieldValue, XPath};
 /// access the current field name and advance to the next one.
 ///
 /// The iterator can be created from an [`XPath`] using the [`From`] trait,
-/// or directly from a slice of field names.
+/// or directly from a slice of [`Segment`]s. Binder segments (`[x]`) are
+/// skipped: only field names are returned.
 ///
 /// # Examples
 ///
 /// ```
-/// use gene::{FieldNameIterator, XPath};
+/// use gene::{FieldNameIterator, Segment, XPath};
 ///
 /// // From XPath
-/// let path = XPath::parse(".parent.child.field").unwrap();
+/// let path = XPath::parse(".parent.children[c].field").unwrap();
 /// let mut iter = FieldNameIterator::from(&path);
 ///
 /// assert_eq!(iter.next_field_name(), Some("parent"));
-/// assert_eq!(iter.next_field_name(), Some("child"));
+/// assert_eq!(iter.next_field_name(), Some("children"));
 /// assert_eq!(iter.next_field_name(), Some("field"));
 /// assert_eq!(iter.next_field_name(), None);
 ///
-/// // From field names directly
-/// let field_names = vec!["parent".to_string(), "child".to_string(), "field".to_string()];
-/// let mut iter = FieldNameIterator::from(field_names.as_slice());
+/// // From segments directly
+/// let segments = vec![Segment::Name("parent".into()), Segment::Name("field".into())];
+/// let mut iter = FieldNameIterator::from(segments.as_slice());
 ///
 /// assert_eq!(iter.next_field_name(), Some("parent"));
-/// assert_eq!(iter.next_field_name(), Some("child"));
 /// assert_eq!(iter.next_field_name(), Some("field"));
 /// assert_eq!(iter.next_field_name(), None);
 /// ```
+#[derive(Debug, Clone, Copy)]
 pub struct FieldNameIterator<'f> {
     i: Option<usize>,
-    field_names: &'f [String],
+    segments: &'f [Segment],
+    bindings: &'f [Binding],
 }
 
-impl<'f> From<&'f [String]> for FieldNameIterator<'f> {
-    fn from(value: &'f [String]) -> Self {
+/// A binder name (`'i'` for `[i]`) and the index of the array element it is bound to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Binding {
+    pub(crate) name: char,
+    pub(crate) index: usize,
+    /// Length of the bound array, only used by rules to visit every element.
+    pub(crate) length: usize,
+}
+
+impl Binding {
+    pub(crate) fn new(name: char, index: usize, length: usize) -> Self {
         Self {
-            i: None,
-            field_names: value,
+            name,
+            index,
+            length,
         }
+    }
+}
+
+impl<'f> From<&'f [Segment]> for FieldNameIterator<'f> {
+    fn from(value: &'f [Segment]) -> Self {
+        Self::with_bindings(value, &[])
     }
 }
 
@@ -55,19 +73,51 @@ impl<'f> From<&'f XPath> for FieldNameIterator<'f> {
 }
 
 impl<'f> FieldNameIterator<'f> {
+    pub(crate) fn with_bindings(segments: &'f [Segment], bindings: &'f [Binding]) -> Self {
+        Self {
+            i: None,
+            segments,
+            bindings,
+        }
+    }
+
+    #[inline]
+    fn next_index(&self) -> Option<usize> {
+        match self.i {
+            Some(i) => i.checked_add(1),
+            None => Some(0),
+        }
+    }
+
+    /// Moves past the binder following the current field, if any, and
+    /// returns the element index it is bound to.
+    // The binder is consumed so that a nested `Vec` does not see it again.
+    #[inline]
+    fn next_bound_index(&mut self) -> Option<usize> {
+        let next = self.next_index()?;
+        let Some(Segment::Binder(binder)) = self.segments.get(next) else {
+            return None;
+        };
+        self.i = Some(next);
+        self.bindings
+            .iter()
+            .find(|binding| binding.name == *binder)
+            .map(|binding| binding.index)
+    }
+
     /// Advances the iterator and returns the next field name.
     ///
-    /// This method moves the iterator to the next position and returns the field name
-    /// at that position. On the first call, it returns the first field name.
+    /// This method moves the iterator to the next field name and returns it,
+    /// skipping binder segments. On the first call, it returns the first field name.
     /// When the iterator reaches the end, it returns `None`.
     ///
     /// # Examples
     ///
     /// ```
-    /// use gene::FieldNameIterator;
+    /// use gene::{FieldNameIterator, XPath};
     ///
-    /// let field_names = vec!["field1".to_string(), "field2".to_string()];
-    /// let mut iter = FieldNameIterator::from(field_names.as_slice());
+    /// let path = XPath::parse(".field1[i].field2").unwrap();
+    /// let mut iter = FieldNameIterator::from(&path);
     ///
     /// assert_eq!(iter.next_field_name(), Some("field1"));
     /// assert_eq!(iter.next_field_name(), Some("field2"));
@@ -75,30 +125,29 @@ impl<'f> FieldNameIterator<'f> {
     /// ```
     #[inline]
     pub fn next_field_name(&mut self) -> Option<&str> {
-        match self.i.as_mut() {
-            Some(i) => {
-                *i = i.checked_add(1)?;
-                self.field_names.get(*i).map(|s| s.as_ref())
-            }
-            None => {
-                self.i = Some(0);
-                self.field_names.first().map(|s| s.as_ref())
+        loop {
+            let next = self.next_index()?;
+            self.i = Some(next);
+            match self.segments.get(next)? {
+                Segment::Name(name) => return Some(name),
+                Segment::Binder(_) => continue,
             }
         }
     }
 
     /// Checks if the iterator is at the last field name.
     ///
-    /// Returns `true` if the current position is at the last field name in the path,
-    /// indicating that this is a terminal field access. Returns `false` otherwise.
+    /// Returns `true` if no field name follows the current position (trailing
+    /// binders are ignored), indicating that this is a terminal field access.
+    /// Returns `false` otherwise.
     ///
     /// # Examples
     ///
     /// ```
-    /// use gene::FieldNameIterator;
+    /// use gene::{FieldNameIterator, XPath};
     ///
-    /// let field_names = vec!["field1".to_string(), "field2".to_string()];
-    /// let mut iter = FieldNameIterator::from(field_names.as_slice());
+    /// let path = XPath::parse(".field1.field2[i]").unwrap();
+    /// let mut iter = FieldNameIterator::from(&path);
     ///
     /// assert_eq!(iter.next_field_name(), Some("field1"));
     /// assert!(!iter.is_terminal()); // At start, not terminal
@@ -107,7 +156,11 @@ impl<'f> FieldNameIterator<'f> {
     /// ```
     #[inline]
     pub fn is_terminal(&self) -> bool {
-        self.i.unwrap_or_default() + 1 == self.field_names.len()
+        let next = self.i.unwrap_or_default() + 1;
+        // past the end is not terminal, same as for an empty path
+        self.segments
+            .get(next..)
+            .is_some_and(|rest| rest.iter().all(Segment::is_binder))
     }
 }
 
@@ -339,46 +392,28 @@ where
     }
 }
 
-macro_rules! impl_field_getter_for_vec {
-    ($($ty:ty),*) => {
-        $(
-            impl<'f> FieldGetter<'f> for Vec<$ty>
-            where
-                $ty: Into<FieldValue<'f>>,
-            {
-                #[inline]
-                fn get_from_iter(
-                    &'f self,
-                    i: FieldNameIterator<'_>,
-                ) -> Option<FieldValue<'f>> {
-                    if !i.is_terminal(){
-                        return None;
-                    }
+impl<'f, T> FieldGetter<'f> for Vec<T>
+where
+    T: FieldGetter<'f>,
+{
+    #[inline]
+    fn get_from_iter(&'f self, mut i: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+        if let Some(index) = i.next_bound_index() {
+            return self.get(index)?.get_from_iter(i);
+        }
 
-                    Some(FieldValue::Vector(self.iter().map(|v| v.into()).collect()))
-                }
-            }
-        )*
-    };
+        // going through an array needs a binder to pick an element
+        if !i.is_terminal() {
+            return None;
+        }
+
+        Some(FieldValue::Vector(
+            self.iter()
+                .filter_map(|element| element.get_from_iter(i))
+                .collect(),
+        ))
+    }
 }
-
-// Apply the macro for common types
-impl_field_getter_for_vec!(
-    String,
-    Cow<'f, str>,
-    &'f str,
-    i8,
-    i16,
-    i32,
-    i64,
-    u8,
-    u16,
-    u32,
-    u64,
-    f32,
-    f64,
-    bool
-);
 
 #[cfg(test)]
 mod test {
@@ -550,6 +585,49 @@ mod test {
             .is_none());
     }
 
+    #[derive(FieldGetter)]
+    struct Hash {
+        algorithm_id: u8,
+        value: String,
+    }
+
+    #[derive(FieldGetter)]
+    struct File {
+        hashes: Vec<Hash>,
+    }
+
+    #[test]
+    fn test_path_through_vec_needs_binder() {
+        let file = File {
+            hashes: vec![
+                Hash {
+                    algorithm_id: 1,
+                    value: "d41d".into(),
+                },
+                Hash {
+                    algorithm_id: 3,
+                    value: "e3b0".into(),
+                },
+            ],
+        };
+
+        assert!(file.get_from_path(&path!(".hashes")).unwrap().is_vector());
+        assert_eq!(file.get_from_path(&path!(".hashes.value")), None);
+        // a binder without a binding picks no element
+        assert_eq!(file.get_from_path(&path!(".hashes[i].value")), None);
+    }
+
+    #[test]
+    fn test_empty_vec() {
+        let file = File { hashes: vec![] };
+
+        assert_eq!(
+            file.get_from_path(&path!(".hashes")),
+            Some(FieldValue::Vector(vec![]))
+        );
+        assert_eq!(file.get_from_path(&path!(".hashes.value")), None);
+    }
+
     #[test]
     fn test_hashmap_field_getter() {
         use std::collections::HashMap;
@@ -614,8 +692,96 @@ mod test {
 
     #[test]
     fn test_regression_is_terminal_empty() {
-        let iter = FieldNameIterator::from(&[] as &[String]);
+        let iter = FieldNameIterator::from(&[] as &[Segment]);
         assert!(!iter.is_terminal());
+    }
+
+    #[test]
+    fn test_field_name_iterator_skips_binders() {
+        let path = XPath::from_str(".a[i].b.c[j]").unwrap();
+        let mut iter = FieldNameIterator::from(&path);
+
+        assert_eq!(iter.next_field_name(), Some("a"));
+        assert!(!iter.is_terminal());
+        assert_eq!(iter.next_field_name(), Some("b"));
+        assert!(!iter.is_terminal());
+        assert_eq!(iter.next_field_name(), Some("c"));
+        assert!(iter.is_terminal());
+        assert_eq!(iter.next_field_name(), None);
+        assert!(!iter.is_terminal());
+    }
+
+    fn get_bound<'f>(
+        value: &'f impl FieldGetter<'f>,
+        path: &XPath,
+        bindings: &[Binding],
+    ) -> Option<FieldValue<'f>> {
+        value.get_from_iter(FieldNameIterator::with_bindings(path.segments(), bindings))
+    }
+
+    #[test]
+    fn test_bound_binder_selects_element() {
+        let file = File {
+            hashes: vec![
+                Hash {
+                    algorithm_id: 1,
+                    value: "d41d".into(),
+                },
+                Hash {
+                    algorithm_id: 3,
+                    value: "e3b0".into(),
+                },
+            ],
+        };
+        let bindings = [Binding::new('j', 0, 2), Binding::new('i', 1, 2)];
+
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[i].value"), &bindings),
+            Some("e3b0".into())
+        );
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[j].algorithm_id"), &bindings),
+            Some(1u8.into())
+        );
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[k].value"), &bindings),
+            None
+        );
+        assert_eq!(
+            get_bound(&file, &path!(".hashes[i].unknown"), &bindings),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bound_binder_out_of_range() {
+        let file = File { hashes: vec![] };
+
+        assert_eq!(
+            get_bound(
+                &file,
+                &path!(".hashes[i].value"),
+                &[Binding::new('i', 0, 0)]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bound_binder_is_used_once_in_nested_vecs() {
+        #[derive(FieldGetter)]
+        struct User {
+            groups: Vec<Vec<String>>,
+        }
+
+        let user = User {
+            groups: vec![vec!["read".into(), "write".into()], vec!["admin".into()]],
+        };
+
+        assert_eq!(
+            get_bound(&user, &path!(".groups[i]"), &[Binding::new('i', 0, 2)]),
+            Some(FieldValue::Vector(vec!["read".into(), "write".into()]))
+        );
     }
 
     #[test]

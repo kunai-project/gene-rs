@@ -584,6 +584,17 @@ pub enum CompileError {
     /// Syntax error in the condition, or reference to an undefined operand.
     #[error("{0}")]
     Condition(#[from] condition::ParseError),
+
+    /// A binder follows different arrays in two operands.
+    #[error("binder [{binder}] follows different arrays in {first} and {second}")]
+    BinderConflict {
+        /// The binder's letter.
+        binder: char,
+        /// First operand using the binder.
+        first: String,
+        /// Operand using the binder on another array.
+        second: String,
+    },
 }
 
 impl TryFrom<Rule> for CompiledRule {
@@ -735,7 +746,7 @@ mod test {
             impl<'f> FieldGetter<'f> for $name{
 
                 fn get_from_iter(&self, _: FieldNameIterator<'_>) -> Option<$crate::FieldValue<'_>>{
-                    unimplemented!()
+                    None
                 }
 
                 fn get_from_path(&self, path: &crate::XPath) -> Option<$crate::FieldValue<'_>> {
@@ -977,6 +988,706 @@ condition: 99999999999999999999 of them
                 condition::ParseError::InvalidCount(_)
             ))
         )));
+    }
+
+    #[test]
+    fn test_binder_on_different_arrays() {
+        let test = r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+    $b: .process.file.hashes[i].algorithm_id == 2
+condition: all of them
+"#;
+
+        let d: Rule = serde_yaml::from_str(test).unwrap();
+        assert!(CompiledRule::try_from(d).is_err_and(|e| matches!(
+            e.kind,
+            ErrorKind::Compile(CompileError::BinderConflict { binder: 'i', ref first, ref second })
+                if matches!((first.as_str(), second.as_str()), ("$a", "$b") | ("$b", "$a"))
+        )));
+    }
+
+    #[test]
+    fn test_binders_on_same_or_distinct_arrays() {
+        let test = r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+    $b: .file.hashes[i].algorithm_id == 2
+    $c: .file.hashes[j].value == 'y'
+    $d: .observables[k].name == 'z'
+condition: all of them
+"#;
+
+        let d: Rule = serde_yaml::from_str(test).unwrap();
+        assert!(CompiledRule::try_from(d).is_ok());
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct Hash {
+        algorithm_id: u8,
+        value: String,
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct File {
+        hashes: Vec<Hash>,
+    }
+
+    def_event!(
+        pub struct FileEvent {
+            file: File,
+        }
+    );
+
+    fn file_event(hashes: &[(u8, &str)]) -> FileEvent {
+        let hashes = hashes
+            .iter()
+            .map(|(algorithm_id, value)| Hash {
+                algorithm_id: *algorithm_id,
+                value: value.to_string(),
+            })
+            .collect();
+        FileEvent {
+            file: File { hashes },
+        }
+    }
+
+    fn compile_rule(yaml: &str) -> CompiledRule {
+        let d: Rule = serde_yaml::from_str(yaml).unwrap();
+        CompiledRule::try_from(d).unwrap()
+    }
+
+    #[test]
+    fn test_binder_matches_on_same_element() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .file.hashes[i].value == 'x'
+condition: $a and $b
+"#,
+        );
+
+        // matching across elements would: one element has algorithm 2, another has value 'x'
+        let event = file_event(&[(1, "x"), (2, "y")]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+
+        let event = file_event(&[(1, "y"), (2, "x")]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_distinct_binders_match_different_elements() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .file.hashes[j].value == 'x'
+condition: $a and $b
+"#,
+        );
+
+        let event = file_event(&[(1, "x"), (2, "y")]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_binder_negation_applies_to_bound_element() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .file.hashes[i].value == 'y'
+condition: $a and not $b
+"#,
+        );
+
+        let event = file_event(&[(1, "x"), (2, "y")]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+
+        let event = file_event(&[(1, "y"), (2, "x")]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_binder_mixed_with_plain_operand() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .file.hashes[i].value == 'x'
+    $c: .file.hashes is some
+condition: all of them
+"#,
+        );
+
+        let event = file_event(&[(2, "x"), (1, "z")]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = file_event(&[(2, "y"), (1, "x")]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    /// Serves `.name` only through an overridden `get_from_path`.
+    #[derive(Debug, Event)]
+    #[event(id = 42, source = "test".into())]
+    struct CustomPathEvent {
+        file: File,
+    }
+
+    impl<'f> FieldGetter<'f> for CustomPathEvent {
+        fn get_from_path(&'f self, path: &crate::XPath) -> Option<FieldValue<'f>> {
+            if path.to_string_lossy() == ".name" {
+                return Some("custom".into());
+            }
+            self.get_from_iter(FieldNameIterator::from(path))
+        }
+
+        fn get_from_iter(&'f self, mut i: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
+            if i.next_field_name()? != "file" {
+                return None;
+            }
+            self.file.get_from_iter(i)
+        }
+    }
+
+    #[test]
+    fn test_binder_keeps_custom_get_from_path_for_plain_operand() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .name == 'custom'
+condition: $a and $b
+"#,
+        );
+
+        let event = CustomPathEvent {
+            file: File {
+                hashes: vec![Hash {
+                    algorithm_id: 2,
+                    value: "x".into(),
+                }],
+            },
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_binder_on_empty_array_does_not_match() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = file_event(&[]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    #[test]
+    fn test_binder_negation_on_empty_array_matches() {
+        // no element can equal 'x', so the negation holds
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+condition: not $a
+"#,
+        );
+
+        let event = file_event(&[]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_binder_negation_matches_if_some_element_differs() {
+        // the condition is evaluated per element, so `not $a` means
+        // "some element is not 'x'", not "no element is 'x'"
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].value == 'x'
+condition: not $a
+"#,
+        );
+
+        let event = file_event(&[(1, "x"), (1, "y")]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = file_event(&[(1, "x")]);
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    #[test]
+    fn test_binder_on_empty_array_keeps_plain_operand() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $name: .name == 'custom'
+    $h: .file.hashes[i].algorithm_id == 2
+    $v: .file.hashes[i].value == 'x'
+condition: $name or ($h and $v)
+"#,
+        );
+
+        let event = CustomPathEvent {
+            file: File { hashes: vec![] },
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_path_through_unbound_array_is_error() {
+        let matches = [
+            ".file.hashes.value is some",
+            ".file.hashes.value is none",
+            ".file.hashes.value == 'x'",
+            ".file.hashes.unknown == 'x'",
+        ];
+        // the rule is wrong whatever the array holds
+        let events = [file_event(&[]), file_event(&[(1, "x")])];
+
+        for m in matches {
+            let cr = compile_rule(&format!(
+                "name: test\nmatches:\n    $a: {m}\ncondition: $a\n"
+            ));
+            for event in &events {
+                assert_eq!(
+                    cr.match_event(event, None).map_err(|e| e.kind),
+                    Err(ErrorKind::Eval(matcher::Error::UnboundArray(
+                        ".file.hashes".into()
+                    ))),
+                    "{m} on {event:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_vector_field_is_some() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $some: .file.hashes is some
+    $none: .file.hashes is none
+condition: $some and not $none
+"#,
+        );
+
+        let event = file_event(&[]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    def_event!(
+        pub struct ParentFileEvent {
+            file: File,
+            parent: File,
+        }
+    );
+
+    #[test]
+    fn test_binder_on_empty_array_keeps_other_binder() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $f: .file.hashes[i].value == 'y'
+    $p: .parent.hashes[j].value == 'x'
+condition: $f or $p
+"#,
+        );
+
+        // the matching element comes last, so every element of the other array
+        // must be visited while one array is empty, whatever the odometer order
+        let event = ParentFileEvent {
+            file: file_event(&[]).file,
+            parent: file_event(&[(1, "z"), (1, "x")]).file,
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = ParentFileEvent {
+            file: file_event(&[(1, "z"), (1, "y")]).file,
+            parent: file_event(&[]).file,
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+
+        let event = ParentFileEvent {
+            file: file_event(&[]).file,
+            parent: file_event(&[(1, "z")]).file,
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(false));
+    }
+
+    #[test]
+    fn test_field_comparison_through_unbound_array_is_error() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes.value == @.parent.hashes.value
+condition: $a
+"#,
+        );
+
+        let event = ParentFileEvent {
+            file: file_event(&[(1, "x")]).file,
+            parent: file_event(&[(1, "x")]).file,
+        };
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::UnboundArray(
+                ".file.hashes".into()
+            )))
+        );
+    }
+
+    #[test]
+    fn test_binder_on_missing_array() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.missing[i].value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = file_event(&[(1, "x")]);
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::FieldNotFound(
+                ".file.missing".into()
+            )))
+        );
+    }
+
+    #[test]
+    fn test_binder_on_array_below_missing_field() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .missing.hashes[i].value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = file_event(&[(1, "x")]);
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::FieldNotFound(
+                ".missing.hashes".into()
+            )))
+        );
+    }
+
+    def_event!(
+        pub struct OptionalFileEvent {
+            file: Option<File>,
+            hashes: Option<Vec<Hash>>,
+        }
+    );
+
+    #[test]
+    fn test_binder_below_none_option_does_not_match() {
+        // like a plain path, a path below a `None` option cannot be checked
+        let event = OptionalFileEvent {
+            file: None,
+            hashes: None,
+        };
+        for path in [".file.hashes[i].value", ".hashes[i].value"] {
+            for (condition, expected) in [("$a", false), ("not $a", true)] {
+                let cr = compile_rule(&format!(
+                    r#"
+name: test
+matches:
+    $a: {path} == 'x'
+condition: {condition}
+"#
+                ));
+                assert_eq!(
+                    cr.match_event(&event, None),
+                    Ok(expected),
+                    "{path}: {condition}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_binder_on_non_array() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file[i].hashes.value == 'x'
+condition: $a
+"#,
+        );
+
+        let event = file_event(&[(1, "x")]);
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::IncompatibleTypes {
+                path: ".file".into(),
+                expect: "vector",
+                got: "some",
+            }))
+        );
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct Proc {
+        hashes: Vec<Hash>,
+    }
+
+    def_event!(
+        pub struct ProcsEvent {
+            procs: Vec<Proc>,
+        }
+    );
+
+    #[test]
+    fn test_binder_behind_unbound_array() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .procs.hashes[i].value == 'x'
+condition: $a
+"#,
+        );
+
+        let procs = ProcsEvent {
+            procs: vec![
+                Proc {
+                    hashes: file_event(&[(1, "x"), (1, "y")]).file.hashes,
+                },
+                Proc {
+                    hashes: file_event(&[(1, "z")]).file.hashes,
+                },
+            ],
+        };
+        // the rule is wrong whatever the outer array holds
+        let no_procs = ProcsEvent { procs: vec![] };
+        for event in [&procs, &no_procs] {
+            assert_eq!(
+                cr.match_event(event, None).map_err(|e| e.kind),
+                Err(ErrorKind::Eval(matcher::Error::UnboundArray(
+                    ".procs".into()
+                ))),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct Privilege {
+        name: String,
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct Group {
+        name: String,
+        privileges: Vec<Privilege>,
+    }
+
+    def_event!(
+        pub struct GroupsEvent {
+            groups: Vec<Group>,
+        }
+    );
+
+    fn groups_event(privileges: &[&str]) -> GroupsEvent {
+        let privileges = privileges
+            .iter()
+            .map(|name| Privilege {
+                name: name.to_string(),
+            })
+            .collect();
+        GroupsEvent {
+            groups: vec![Group {
+                name: "admins".into(),
+                privileges,
+            }],
+        }
+    }
+
+    fn assert_unbound_array(m: &str, events: &[&GroupsEvent], array: &str) {
+        let cr = compile_rule(&format!(
+            r#"
+name: test
+matches:
+    $a: {m}
+condition: $a
+"#
+        ));
+        for event in events {
+            assert_eq!(
+                cr.match_event(*event, None).map_err(|e| e.kind),
+                Err(ErrorKind::Eval(matcher::Error::UnboundArray(array.into()))),
+                "{m} on {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unbound_array_after_binder() {
+        // the rule is wrong whatever the unbound array holds
+        let events = [&groups_event(&["x"]), &groups_event(&[])];
+        for m in [
+            ".groups[i].privileges.name is some",
+            ".groups[i].privileges.name == 'x'",
+        ] {
+            assert_unbound_array(m, &events, ".groups[i].privileges");
+        }
+    }
+
+    #[test]
+    fn test_binder_on_field_projected_through_unbound_array() {
+        let events = [&groups_event(&[]), &GroupsEvent { groups: vec![] }];
+        for m in [".groups.name[i] is some", ".groups.name[i] == 'admins'"] {
+            assert_unbound_array(m, &events, ".groups");
+        }
+    }
+
+    def_event!(
+        pub struct MatrixEvent {
+            matrix: Vec<Vec<String>>,
+        }
+    );
+
+    #[test]
+    fn test_binder_on_vector_of_vectors() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .matrix[i] is some
+condition: $a
+"#,
+        );
+
+        let event = MatrixEvent {
+            matrix: vec![vec!["x".into()], vec![]],
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_vector_of_vectors_field_is_some() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .matrix is some
+condition: $a
+"#,
+        );
+
+        let event = MatrixEvent {
+            matrix: vec![vec!["x".into()]],
+        };
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[derive(Debug, FieldGetter)]
+    struct MapFile {
+        hashes: Vec<HashMap<String, String>>,
+    }
+
+    def_event!(
+        pub struct MapFileEvent {
+            file: MapFile,
+        }
+    );
+
+    fn map_file_event(hashes: &[&[(&str, &str)]]) -> MapFileEvent {
+        let hashes = hashes
+            .iter()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect()
+            })
+            .collect();
+        MapFileEvent {
+            file: MapFile { hashes },
+        }
+    }
+
+    #[test]
+    fn test_binder_skips_element_missing_field() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .file.hashes[i].value == 'y'
+condition: $a and $b
+"#,
+        );
+
+        let event = map_file_event(&[&[("value", "x")], &[("algorithm_id", "2"), ("value", "y")]]);
+        assert_eq!(cr.match_event(&event, None), Ok(true));
+    }
+
+    #[test]
+    fn test_binder_field_missing_in_every_element() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+condition: $a
+"#,
+        );
+
+        let event = map_file_event(&[&[("value", "x")], &[("value", "y")]]);
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::FieldNotFound(
+                ".file.hashes[i].algorithm_id".into()
+            )))
+        );
+    }
+
+    #[test]
+    fn test_binder_keeps_field_not_found_on_plain_operand() {
+        let cr = compile_rule(
+            r#"
+name: test
+matches:
+    $a: .file.hashes[i].algorithm_id == 2
+    $b: .unknown == 'x'
+condition: $a and $b
+"#,
+        );
+
+        // `$b` is only evaluated on the second element, where `$a` is true
+        let event = file_event(&[(1, "x"), (2, "y")]);
+        assert_eq!(
+            cr.match_event(&event, None).map_err(|e| e.kind),
+            Err(ErrorKind::Eval(matcher::Error::FieldNotFound(
+                ".unknown".into()
+            )))
+        );
     }
 
     #[test]

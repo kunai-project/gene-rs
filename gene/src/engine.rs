@@ -810,7 +810,7 @@ mod test {
             impl<'f> FieldGetter<'f> for $name{
 
                 fn get_from_iter(&'f self, _: FieldNameIterator<'_>) -> Option<$crate::FieldValue<'f>>{
-                    unimplemented!()
+                    None
                 }
 
                 fn get_from_path(&self, path: &crate::XPath) -> Option<$crate::FieldValue<'_>> {
@@ -860,7 +860,7 @@ actions: ["do_something"]
     }
 
     #[test]
-    fn test_basic_match_scan_vector() {
+    fn test_scan_vector_field_needs_binder() {
         let mut c = Compiler::new();
 
         c.load_rules_from_str(
@@ -880,9 +880,16 @@ condition: $a
             source = "test",
             (".ip", vec!["9.9.9.9", "8.8.4.4"])
         );
-        let sr = e.scan(&Dummy {}).unwrap();
-        assert!(sr.detection_decision().is_include());
-        assert!(sr.includes_detection("test"));
+        let err = e.scan(&Dummy {}).unwrap_err();
+        assert!(!err.0.includes_detection("test"));
+        assert!(
+            matches!(
+                err.1.kind,
+                rules::ErrorKind::Eval(rules::MatchError::IncompatibleTypes { .. })
+            ),
+            "{}",
+            err.1
+        );
     }
 
     #[test]
@@ -1185,7 +1192,7 @@ name: match.all
 
     impl<'f> FieldGetter<'f> for Recorder {
         fn get_from_iter(&'f self, _: FieldNameIterator<'_>) -> Option<FieldValue<'f>> {
-            unimplemented!()
+            None
         }
 
         fn get_from_path(&self, path: &crate::XPath) -> Option<FieldValue<'_>> {
@@ -1387,6 +1394,27 @@ condition: $cmd && !$dep
         assert!(!err.0.includes_detection("rule"));
         assert!(err.1.to_string().contains(".missing"), "{}", err.1);
         assert_eq!(ev.count(".missing"), 1);
+    }
+
+    #[test]
+    fn test_binder_conflict_rejected_by_engine() {
+        let conflict = r#"
+name: rule
+matches:
+    $a: .file.hashes[i].value == 'x'
+    $b: .procs[i].name == 'y'
+condition: $a and $b
+"#;
+        // rules are compiled when the engine is built
+        let mut c = Compiler::new();
+        c.load_rules_from_str(conflict).unwrap();
+        assert!(matches!(
+            Engine::try_from(c),
+            Err(compiler::Error::Rule(rules::Error {
+                kind: rules::ErrorKind::Compile(rules::CompileError::BinderConflict { .. }),
+                ..
+            }))
+        ));
     }
 
     #[test]

@@ -11,12 +11,13 @@ use thiserror::Error;
 
 use crate::{
     engine::ScanContext,
+    event::Binding,
     rules,
     values::{Number, NumberError},
-    Event, FieldValue,
+    Event, FieldNameIterator, FieldValue,
 };
 
-use crate::paths::{PathError, XPath};
+use crate::paths::{PathError, Segment, XPath};
 
 #[derive(Parser)]
 #[grammar = "rules/grammars/match.pest"]
@@ -26,31 +27,26 @@ impl MatchParser {
     #[inline]
     pub(crate) fn parse_path_segments(
         pairs: Pairs<Rule>,
-    ) -> Result<Vec<String>, Box<pest::error::Error<Rule>>> {
-        fn _parse_segments(mut pairs: Pairs<Rule>, segments: &mut Vec<String>) {
-            if let Some(next) = pairs.next() {
-                match next.as_rule() {
-                    Rule::field_path => _parse_segments(next.into_inner(), segments),
-                    Rule::segment | Rule::segment_with_ws => {
-                        segments.push(next.as_str().into());
-                        if let Some(next) = pairs.next() {
-                            _parse_segments(next.into_inner(), segments)
-                        }
-                    }
-                    _ => {}
+    ) -> Result<Vec<Segment>, Box<pest::error::Error<Rule>>> {
+        let mut segments = vec![];
+        // flatten walks nested field_path pairs in source order
+        for pair in pairs.flatten() {
+            match pair.as_rule() {
+                Rule::segment | Rule::segment_with_ws => {
+                    segments.push(Segment::Name(pair.as_str().into()))
                 }
+                // the grammar guarantees exactly one ASCII letter
+                Rule::binder_name => segments.extend(pair.as_str().chars().map(Segment::Binder)),
+                _ => {}
             }
         }
-
-        let mut segments = vec![];
-        _parse_segments(pairs, &mut segments);
         Ok(segments)
     }
 
     pub(crate) fn parse_path<S: AsRef<str>>(
         s: S,
-    ) -> Result<Vec<String>, Box<pest::error::Error<Rule>>> {
-        let pairs = MatchParser::parse(Rule::field_path, s.as_ref())?;
+    ) -> Result<Vec<Segment>, Box<pest::error::Error<Rule>>> {
+        let pairs = MatchParser::parse(Rule::path, s.as_ref())?;
         Self::parse_path_segments(pairs)
     }
 
@@ -161,6 +157,10 @@ pub enum Error {
         /// Type of the event field.
         got: &'static str,
     },
+    /// A path goes through an array without a binder (`.hashes.value`
+    /// instead of `.hashes[i].value`).
+    #[error("path goes through array={0} without a binder")]
+    UnboundArray(String),
     /// A dependency failed; wraps its error.
     #[error("dependency: {0}")]
     Rule(Box<rules::Error>),
@@ -206,16 +206,23 @@ impl Match {
     /// Rough relative evaluation cost, used to evaluate cheap operands first.
     pub(crate) const fn cost(&self) -> u8 {
         match self {
-            // scans the whole field, unlike equality
-            Self::Direct(d) if matches!(d.op, Op::Contains | Op::IContains) => 2,
-            Self::Direct(d) => match d.value {
-                MatchValue::Bool(_)
-                | MatchValue::Number(_)
-                | MatchValue::Some
-                | MatchValue::None => 0,
-                MatchValue::String(_) | MatchValue::StringOrNumber(..) => 1,
-                MatchValue::Regex(_) => 3,
-            },
+            Self::Direct(d) => {
+                // scans the whole field, unlike equality
+                let cost = if matches!(d.op, Op::Contains | Op::IContains) {
+                    2
+                } else {
+                    match d.value {
+                        MatchValue::Bool(_)
+                        | MatchValue::Number(_)
+                        | MatchValue::Some
+                        | MatchValue::None => 0,
+                        MatchValue::String(_) | MatchValue::StringOrNumber(..) => 1,
+                        MatchValue::Regex(_) => 3,
+                    }
+                };
+                // plain operands run first so a false one ends each element pass early
+                cost + d.binder.is_some() as u8
+            }
             Self::Indirect(_) => 2,
             Self::Rule(_) => 4,
         }
@@ -253,12 +260,13 @@ impl Match {
         &self,
         event: &E,
         ctx: Option<&mut ScanContext<'_, E>>,
+        bindings: &[Binding],
     ) -> Result<bool, Error>
     where
         E: for<'e> Event<'e>,
     {
         match self {
-            Self::Direct(m) => m.match_event(event),
+            Self::Direct(m) => m.match_event(event, bindings),
             Self::Indirect(m) => m.match_event(event),
             Self::Rule(m) => m.match_event(ctx),
         }
@@ -290,11 +298,61 @@ impl FromStr for IndirectMatch {
             .find(|p| matches!(p.as_rule(), Rule::indirect_field_path))
             .unwrap();
 
+        let field_path = XPath::from_str(first.as_str())?;
+        // easier to trim @ than walking through the parsed data
+        let other_field = XPath::from_str(second.as_str().trim_start_matches('@'))?;
+
+        if field_path.iter_segments().any(Segment::is_binder) {
+            return Err(ParseError::new(INDIRECT_BINDER_ERROR, first.as_span()));
+        }
+        if other_field.iter_segments().any(Segment::is_binder) {
+            return Err(ParseError::new(INDIRECT_BINDER_ERROR, second.as_span()));
+        }
+
         Ok(Self {
-            field_path: XPath::from_str(first.as_str())?,
-            // easier to trim @ than walking through the parsed data
-            other_field: XPath::from_str(second.as_str().trim_start_matches('@'))?,
+            field_path,
+            other_field,
         })
+    }
+}
+
+const INDIRECT_BINDER_ERROR: &str = "binders are not allowed in indirect matches";
+
+/// Returns the first array strictly above `path` in `event`, if any, with
+/// `bindings` selecting the element of the path's binder.
+fn unbound_parent_array<E>(event: &E, path: &XPath, bindings: &[Binding]) -> Option<String>
+where
+    E: for<'e> Event<'e>,
+{
+    let segments = path.segments();
+    let binder = segments.iter().position(Segment::is_binder);
+    for end in 1..segments.len() {
+        // the bound array reads as a vector when its binder is cut off
+        if Some(end) == binder {
+            continue;
+        }
+        let parent = FieldNameIterator::with_bindings(&segments[..end], bindings);
+        if matches!(event.get_from_iter(parent), Some(FieldValue::Vector(_))) {
+            let names = segments[..end].iter().map(|segment| match segment {
+                Segment::Name(name) => format!(".{name}"),
+                Segment::Binder(letter) => format!("[{letter}]"),
+            });
+            return Some(names.collect());
+        }
+    }
+    None
+}
+
+/// Error for `path` finding nothing in `event` with `bindings`.
+// the `Vec` getter finds nothing past an array without a binder, hence `UnboundArray`
+#[cold]
+pub(crate) fn missing_field_error<E>(event: &E, path: &XPath, bindings: &[Binding]) -> Error
+where
+    E: for<'e> Event<'e>,
+{
+    match unbound_parent_array(event, path, bindings) {
+        Some(array) => Error::UnboundArray(array),
+        None => Error::FieldNotFound(path.to_string_lossy().into()),
     }
 }
 
@@ -303,17 +361,13 @@ impl IndirectMatch {
     where
         E: for<'e> Event<'e>,
     {
-        let src = event
-            .get_from_path(&self.field_path)
-            .ok_or(Error::FieldNotFound(
-                self.field_path.to_string_lossy().into(),
-            ))?;
+        let Some(src) = event.get_from_path(&self.field_path) else {
+            return Err(missing_field_error(event, &self.field_path, &[]));
+        };
 
-        let tgt = event
-            .get_from_path(&self.other_field)
-            .ok_or(Error::FieldNotFound(
-                self.other_field.to_string_lossy().into(),
-            ))?;
+        let Some(tgt) = event.get_from_path(&self.other_field) else {
+            return Err(missing_field_error(event, &self.other_field, &[]));
+        };
 
         Ok(src == tgt)
     }
@@ -365,11 +419,39 @@ impl Op {
     }
 }
 
+/// A binder and the path of the array it follows, e.g. `i` and `.file.hashes`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoundArray {
+    pub(crate) name: char,
+    pub(crate) array: XPath,
+}
+
+impl BoundArray {
+    /// Returns the binder of `path` and the path of the array it follows.
+    fn from_path(path: &XPath) -> Result<Option<Self>, PathError> {
+        let Some(name) = path.iter_segments().find_map(|segment| match segment {
+            Segment::Binder(name) => Some(*name),
+            Segment::Name(_) => None,
+        }) else {
+            return Ok(None);
+        };
+        let text = path.to_string_lossy();
+        // the grammar only allows `[` in binders
+        let Some((array, _)) = text.split_once('[') else {
+            return Ok(None);
+        };
+        let array = XPath::parse(array)?;
+        Ok(Some(Self { name, array }))
+    }
+}
+
 /// DirectMatch represensts the needed information to perform a matching
 /// operation on a log field
 #[derive(Debug, Clone)]
 pub(crate) struct DirectMatch {
     field_path: XPath,
+    /// Binder of `field_path`, with the array it follows.
+    binder: Option<BoundArray>,
     op: Op,
     value: MatchValue,
 }
@@ -482,7 +564,15 @@ impl FromStr for DirectMatch {
         for pair in pairs {
             match pair.as_rule() {
                 Rule::field_path => {
-                    field_path = Some(XPath::parse(pair.as_str())?);
+                    let path = XPath::parse(pair.as_str())?;
+                    // nested binders are not supported yet
+                    if path.binder_count() > 1 {
+                        return Err(ParseError::new(
+                            "a path accepts only one binder",
+                            pair.as_span(),
+                        ));
+                    }
+                    field_path = Some(path);
                 }
                 Rule::eq_value | Rule::numeric_value | Rule::string_value => {
                     value = Some(MatchValue::from_pair(op.unwrap(), pair)?)
@@ -494,8 +584,10 @@ impl FromStr for DirectMatch {
         }
 
         // parser guarantees those values are available
+        let field_path = field_path.unwrap();
         let m = DirectMatch {
-            field_path: field_path.unwrap(),
+            binder: BoundArray::from_path(&field_path)?,
+            field_path,
             op: op.unwrap(),
             value: value.unwrap(),
         };
@@ -515,23 +607,44 @@ macro_rules! cmp_values {
 }
 
 impl DirectMatch {
+    /// Returns the path's binder and the path of the array it follows.
+    pub(crate) fn binder(&self) -> Option<&BoundArray> {
+        self.binder.as_ref()
+    }
+
     #[inline]
-    pub(crate) fn match_event<E>(&self, event: &E) -> Result<bool, Error>
+    pub(crate) fn match_event<E>(&self, event: &E, bindings: &[Binding]) -> Result<bool, Error>
     where
         E: for<'e> Event<'e>,
     {
-        if let Some(fvalue) = event.get_from_path(&self.field_path) {
-            return self
-                .match_value(&fvalue)
-                .map_err(|_| Error::IncompatibleTypes {
-                    path: self.field_path.to_string_lossy().into(),
-                    expect: self.value.type_str(),
-                    got: fvalue.type_str(),
-                });
-        }
-        Err(Error::FieldNotFound(
-            self.field_path.to_string_lossy().into(),
-        ))
+        // custom getters may override get_from_path, which cannot receive bindings
+        let field = match &self.binder {
+            None => event.get_from_path(&self.field_path),
+            Some(bound) => {
+                // an empty array binds no element, so its operands cannot match;
+                // checked here, not per operand: it slowed rules without binders
+                let is_empty_array = bindings
+                    .iter()
+                    .any(|binding| binding.name == bound.name && binding.length == 0);
+                if is_empty_array {
+                    return Ok(false);
+                }
+                event.get_from_iter(FieldNameIterator::with_bindings(
+                    self.field_path.segments(),
+                    bindings,
+                ))
+            }
+        };
+        let Some(fvalue) = field else {
+            return Err(missing_field_error(event, &self.field_path, bindings));
+        };
+
+        self.match_value(&fvalue)
+            .map_err(|_| Error::IncompatibleTypes {
+                path: self.field_path.to_string_lossy().into(),
+                expect: self.value.type_str(),
+                got: fvalue.type_str(),
+            })
     }
 
     #[inline]
@@ -548,15 +661,6 @@ impl DirectMatch {
         };
 
         let fv = compat.as_ref().unwrap_or(tgt);
-
-        if let FieldValue::Vector(v) = fv {
-            for fv in v.iter() {
-                if self.match_value(fv)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
 
         // a field without value matches only `none`, it is not a type mismatch
         if let FieldValue::None = fv {
@@ -741,9 +845,9 @@ mod test {
         let dm = DirectMatch::from_str(r#".data.exe.file == "ba ba C:\windows\test\w""#).unwrap();
 
         assert_eq!(dm.field_path.to_string_lossy(), ".data.exe.file");
-        assert_eq!(dm.field_path.segments()[0], "data");
-        assert_eq!(dm.field_path.segments()[1], "exe");
-        assert_eq!(dm.field_path.segments()[2], "file");
+        assert_eq!(dm.field_path.segments()[0], Segment::Name("data".into()));
+        assert_eq!(dm.field_path.segments()[1], Segment::Name("exe".into()));
+        assert_eq!(dm.field_path.segments()[2], Segment::Name("file".into()));
 
         assert!(DirectMatch::from_str(r#".data.exe.size == none"#)
             .unwrap()
@@ -863,15 +967,6 @@ mod test {
     }
 
     #[test]
-    fn test_none_in_vector_does_not_match() {
-        let dm = DirectMatch::from_str(".f == 'x'").unwrap();
-        let field = FieldValue::Vector(vec![FieldValue::None, "y".into()]);
-        assert_eq!(dm.match_value(&field), Ok(false));
-        let field = FieldValue::Vector(vec![FieldValue::None, "x".into()]);
-        assert_eq!(dm.match_value(&field), Ok(true));
-    }
-
-    #[test]
     fn test_none_on_field_with_value_does_not_match() {
         let fields = [
             "x".into(),
@@ -884,6 +979,66 @@ mod test {
             let dm = DirectMatch::from_str(m).unwrap();
             for field in &fields {
                 assert_eq!(dm.match_value(field), Ok(false), "{m} on {field:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_vector_field_is_a_value() {
+        // an empty vector or one holding None is still a value, so an
+        // optional vector field can be matched and `is some` == `not is none`
+        let fields = [
+            FieldValue::Vector(vec![]),
+            FieldValue::Vector(vec![FieldValue::None]),
+            FieldValue::Vector(vec![FieldValue::None, "x".into()]),
+        ];
+        let is_some = DirectMatch::from_str(".f is some").unwrap();
+        for field in &fields {
+            assert_eq!(is_some.match_value(field), Ok(true), "is some on {field:?}");
+        }
+        for m in [".f is none", ".f == none"] {
+            let dm = DirectMatch::from_str(m).unwrap();
+            for field in &fields {
+                assert_eq!(dm.match_value(field), Ok(false), "{m} on {field:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_value_operator_on_vector_field_is_error() {
+        // per-element matching goes through binders: `.f[i] == 'x'`
+        let matches = [
+            ".f == 'x'",
+            ".f == '42'",
+            ".f == 42",
+            ".f is true",
+            ".f > 42",
+            ".f >= 42",
+            ".f < 42",
+            ".f <= 42",
+            ".f &= 0x40",
+            ".f ~= 'x'",
+            ".f imatches 'x'",
+            ".f iequals 'x'",
+            ".f contains 'x'",
+            ".f icontains 'x'",
+            ".f startswith 'x'",
+            ".f istartswith 'x'",
+            ".f endswith 'x'",
+            ".f iendswith 'x'",
+        ];
+        let fields = [
+            FieldValue::Vector(vec![]),
+            FieldValue::Vector(vec!["x".into()]),
+            FieldValue::Vector(vec![42.into()]),
+            FieldValue::Vector(vec![FieldValue::Bool(true)]),
+            FieldValue::Vector(vec![FieldValue::None, "x".into()]),
+            FieldValue::Vector(vec![FieldValue::Vector(vec!["x".into()])]),
+        ];
+        for m in matches {
+            let dm = DirectMatch::from_str(m).unwrap();
+            for field in &fields {
+                assert_eq!(dm.match_value(field), Err(()), "{m} on {field:?}");
             }
         }
     }
@@ -908,13 +1063,13 @@ mod test {
 
         // no Inner value exists to check the path against, so a typo cannot be told
         // apart from a valid field and must not raise FieldNotFound
-        assert_eq!(dm.match_event(&OptEvent { opt: None }), Ok(false));
+        assert_eq!(dm.match_event(&OptEvent { opt: None }, &[]), Ok(false));
 
         let some = OptEvent {
             opt: Some(Inner { field: "x".into() }),
         };
         assert!(matches!(
-            dm.match_event(&some),
+            dm.match_event(&some, &[]),
             Err(Error::FieldNotFound(_))
         ));
     }
@@ -1058,15 +1213,6 @@ mod test {
     }
 
     #[test]
-    fn test_iequals_vector_field() {
-        let dm = DirectMatch::from_str(r#".data.field iequals 'bash'"#).unwrap();
-        let field = FieldValue::Vector(vec!["sh".into(), "BASH".into()]);
-        assert!(dm.match_value(&field).unwrap());
-        let field = FieldValue::Vector(vec!["sh".into(), "zsh".into()]);
-        assert!(!dm.match_value(&field).unwrap());
-    }
-
-    #[test]
     fn test_iequals_non_string_field_is_error() {
         let dm = DirectMatch::from_str(r#".data.field iequals '42'"#).unwrap();
         assert!(dm.match_value(&42.into()).is_err());
@@ -1120,17 +1266,6 @@ mod test {
             let dm = DirectMatch::from_str(&format!(".data.field {op} '0x40'")).unwrap();
             assert!(dm.match_value(&"flags=0x40".into()).unwrap());
             assert!(!dm.match_value(&"64".into()).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_contains_vector_field() {
-        for op in ["contains", "icontains"] {
-            let dm = DirectMatch::from_str(&format!(".data.field {op} 'bash'")).unwrap();
-            let field = FieldValue::Vector(vec!["sh".into(), "/bin/bash".into()]);
-            assert!(dm.match_value(&field).unwrap());
-            let field = FieldValue::Vector(vec!["sh".into(), "zsh".into()]);
-            assert!(!dm.match_value(&field).unwrap());
         }
     }
 
@@ -1276,17 +1411,6 @@ mod test {
     }
 
     #[test]
-    fn test_startswith_endswith_vector_field() {
-        for op in PREFIX_SUFFIX_OPS {
-            let dm = DirectMatch::from_str(&format!(".data.field {op} 'bash'")).unwrap();
-            let field = FieldValue::Vector(vec!["sh".into(), "bash".into()]);
-            assert!(dm.match_value(&field).unwrap());
-            let field = FieldValue::Vector(vec!["sh".into(), "zsh".into()]);
-            assert!(!dm.match_value(&field).unwrap());
-        }
-    }
-
-    #[test]
     fn test_startswith_endswith_non_string_field_is_error() {
         for op in PREFIX_SUFFIX_OPS {
             let dm = DirectMatch::from_str(&format!(".data.field {op} '42'")).unwrap();
@@ -1315,6 +1439,14 @@ mod test {
     }
 
     #[test]
+    fn test_bound_operand_costs_more_than_plain() {
+        assert!(
+            direct_match_cost(".file.hashes.value == 'x'")
+                < direct_match_cost(".file.hashes[i].value == 'x'")
+        );
+    }
+
+    #[test]
     fn test_indirect_match() {
         let im = IndirectMatch::from_str(r#".data.exe.size == @.data."field with space""#)
             .map_err(|e| {
@@ -1328,8 +1460,11 @@ mod test {
             im.other_field.to_string_lossy(),
             r#".data."field with space""#
         );
-        assert_eq!(im.other_field.segments()[0], "data");
-        assert_eq!(im.other_field.segments()[1], "field with space");
+        assert_eq!(im.other_field.segments()[0], Segment::Name("data".into()));
+        assert_eq!(
+            im.other_field.segments()[1],
+            Segment::Name("field with space".into())
+        );
     }
 
     #[test]
@@ -1337,11 +1472,53 @@ mod test {
         let segments =
             MatchParser::parse_path(r#".data.exe.file."with whitespace"."whitespace and .""#)
                 .unwrap();
-        assert_eq!(segments[0], "data");
-        assert_eq!(segments[1], "exe");
-        assert_eq!(segments[2], "file");
-        assert_eq!(segments[3], "with whitespace");
-        assert_eq!(segments[4], "whitespace and .");
+        assert_eq!(segments[0], Segment::Name("data".into()));
+        assert_eq!(segments[1], Segment::Name("exe".into()));
+        assert_eq!(segments[2], Segment::Name("file".into()));
+        assert_eq!(segments[3], Segment::Name("with whitespace".into()));
+        assert_eq!(segments[4], Segment::Name("whitespace and .".into()));
+    }
+
+    #[test]
+    fn test_direct_match_rejects_invalid_binders() {
+        // `[I]` and `[0]` are covered by the path tests
+        for invalid in [
+            ".file.hashes[ij].value == 'abc'",
+            ".file.hashes[].value == 'abc'",
+            ".file.hashes[ i ].value == 'abc'",
+            ".file.hashes[i][j].value == 'abc'",
+        ] {
+            assert!(DirectMatch::from_str(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_direct_match_rejects_multiple_binders() {
+        for invalid in [".a[i].b[j].c == 1", ".a[i].b[i].c == 1"] {
+            assert!(DirectMatch::from_str(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_indirect_match_rejects_binders() {
+        for invalid in [".a[i].b == @.c", ".a.b == @.c[i].d"] {
+            assert!(IndirectMatch::from_str(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_direct_match_binder() {
+        let dm = DirectMatch::from_str(".file.hashes[i].value == 'abc'").unwrap();
+        assert_eq!(
+            dm.binder(),
+            Some(&BoundArray {
+                name: 'i',
+                array: XPath::parse(".file.hashes").unwrap(),
+            })
+        );
+
+        let dm = DirectMatch::from_str(".file.hashes.value == 'abc'").unwrap();
+        assert_eq!(dm.binder(), None);
     }
 
     #[test]

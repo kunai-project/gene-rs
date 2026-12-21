@@ -147,6 +147,45 @@
 //! - Prefix and suffix search (`startswith` and `endswith` operators, `istartswith` and `iendswith` for ASCII case-insensitive)
 //!   - in `i…` operators, non-ASCII cased letters (e.g. `'É'`) are rejected: use `imatches`
 //!
+//! ### Arrays and Binders
+//!
+//! Array items are matched through a binder: a lowercase letter in brackets
+//! (`[i]`) naming one element of the array it follows. Operands using the same
+//! binder are evaluated on the same element; the rule matches if some choice of
+//! elements makes the condition true.
+//!
+//! ```yaml
+//! matches:
+//!     $sha256: .file.hashes[i].algorithm_id == 3
+//!     $known: .file.hashes[i].value == 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+//! condition: $sha256 and $known
+//! ```
+//!
+//! - Different letters may designate the same element: `[i]` and `[j]` on the
+//!   same array try every pair of elements.
+//! - Each binder multiplies the work by the size of its array: with two
+//!   binders on arrays of 100 elements, the condition may run 10 000 times
+//!   per event. Array sizes come from the events, so keep binders few.
+//! - A binder applies to one array only: the same letter on two different
+//!   arrays is a `BinderConflict` error.
+//! - A path takes at most one binder (`.a[i].b[j]` is rejected), and binders
+//!   are not allowed in field comparisons (`@.field`).
+//! - A path must not go through an array without a binder, whatever the array
+//!   holds: `.file.hashes.value` is an `UnboundArray` error (write
+//!   `.file.hashes[i].value`), and so is `.procs.hashes[i]` if `.procs` is an
+//!   array (bind `.procs[i]` instead).
+//! - `not` applies to the chosen element: `not $known` means "some hash is not
+//!   that value, or there is no hash", not "no hash has that value".
+//! - An empty array binds no element: its operands are `false`, the rest of
+//!   the condition is still evaluated. An array below a `None` option is
+//!   treated as empty. A missing array is a `FieldNotFound` error.
+//! - An element lacking the bound field is skipped; `FieldNotFound` is raised
+//!   only if no element could be evaluated.
+//! - On an array field without a binder, only `is some`, `is none` and
+//!   `== none` apply; other operators give `IncompatibleTypes`
+//!   (`.ips ~= 'x'` must be written `.ips[i] ~= 'x'`). The same goes for an
+//!   array nested in a bound element (`.groups[i].privileges`).
+//!
 //! ### Advanced Capabilities
 //! - **Rule Dependencies**: Chain rules together for complex detection logic
 //! - **Metadata Support**: Rich metadata including MITRE ATT&CK mappings
@@ -164,7 +203,7 @@ pub mod values;
 pub use values::FieldValue;
 
 mod paths;
-pub use paths::XPath;
+pub use paths::{Segment, XPath};
 
 mod raw_path;
 pub use gene_encoding::escape_invalid_utf8;

@@ -1,7 +1,10 @@
 sep             = _{ "." }
 segment         =  { (ASCII_ALPHANUMERIC | "_" | "-")+ }
 segment_with_ws =  { (ASCII_ALPHANUMERIC | WHITESPACE | "." | "_" | "-")+ }
-field_path      = ${ sep ~ ("\"" ~ segment_with_ws ~ "\"" | segment) ~ field_path* }
+binder_name     =  { ASCII_ALPHA_LOWER }
+binder          =  { "[" ~ binder_name ~ "]" }
+field_path      = ${ sep ~ ("\"" ~ segment_with_ws ~ "\"" | segment) ~ binder? ~ field_path* }
+path            = _{ SOI ~ field_path ~ EOI }
 
 value_dq   = @{ "\"" ~ (!("\"") ~ ANY)* ~ "\"" }
 value_sq   = @{ "'" ~ (!("'") ~ ANY)* ~ "'" }
