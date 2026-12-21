@@ -175,8 +175,8 @@ condition: $sha256 and $known
 - `not` applies to the chosen element: `not $known` means "some hash is not
   that value, or there is no hash", not "no hash has that value".
 - An empty array binds no element: its operands are `false`, the rest of
-  the condition is still evaluated. A missing array is a `FieldNotFound`
-  error.
+  the condition is still evaluated. An array below a `None` option is
+  treated as empty. A missing array is a `FieldNotFound` error.
 - An element lacking the bound field is skipped; `FieldNotFound` is raised
   only if no element could be evaluated.
 - On an array field without a binder, only `is some`, `is none` and

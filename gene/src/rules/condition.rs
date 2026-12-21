@@ -191,6 +191,8 @@ impl Operands {
                     }
                     bindings.push(Binding::new(bound.name, 0, elements.len()))
                 }
+                // like a plain path, a path below a `None` option does not match
+                Some(FieldValue::None) => bindings.push(Binding::new(bound.name, 0, 0)),
                 Some(other) => {
                     return Err(matcher::Error::IncompatibleTypes {
                         path: bound.array.to_string_lossy().into(),

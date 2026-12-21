@@ -1396,6 +1396,39 @@ condition: $a
         );
     }
 
+    def_event!(
+        pub struct OptionalFileEvent {
+            file: Option<File>,
+            hashes: Option<Vec<Hash>>,
+        }
+    );
+
+    #[test]
+    fn test_binder_below_none_option_does_not_match() {
+        // like a plain path, a path below a `None` option cannot be checked
+        let event = OptionalFileEvent {
+            file: None,
+            hashes: None,
+        };
+        for path in [".file.hashes[i].value", ".hashes[i].value"] {
+            for (condition, expected) in [("$a", false), ("not $a", true)] {
+                let cr = compile_rule(&format!(
+                    r#"
+name: test
+matches:
+    $a: {path} == 'x'
+condition: {condition}
+"#
+                ));
+                assert_eq!(
+                    cr.match_event(&event, None),
+                    Ok(expected),
+                    "{path}: {condition}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_binder_on_non_array() {
         let cr = compile_rule(

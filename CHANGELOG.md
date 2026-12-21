@@ -13,7 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Operands using the same binder are evaluated on the same element; the rule
   matches if some choice of elements makes the condition true. An empty array
   binds no element: its operands are `false`, the rest of the condition is
-  still evaluated. A path takes at most one binder, and binders are not
+  still evaluated; an array below a `None` option is treated as empty.
+  A path takes at most one binder, and binders are not
   allowed in field comparisons (`@.field`).
 - `CompileError::BinderConflict`: the same binder follows different arrays in
   two operands.
